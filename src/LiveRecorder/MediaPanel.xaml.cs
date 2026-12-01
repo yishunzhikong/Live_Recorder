@@ -194,7 +194,8 @@ public sealed partial class MediaPanel : UserControl
         }
 
         MediaService.NetworkMediaSelection? selection = await SelectInputAsync(input, token);
-        string output = await _media.DownloadAsync(input.Source, OutputDirectory(), CreateProgress(), token, input.WebFormat?.Headers, selection);
+        string output = await _media.DownloadAsync(input.Source, OutputDirectory(), CreateProgress(), token,
+            input.WebFormat?.Headers, selection, title: input.WebFormat?.Title);
         ShowOutput("下载完成", output);
     });
 
@@ -211,7 +212,7 @@ public sealed partial class MediaPanel : UserControl
         MediaService.NetworkMediaSelection? selection = await SelectInputAsync(input, token);
         RecordingOptions options = CreateRecordingOptions(settings, format is null);
         RecordingResult recording = await _media.RecordAsync(source, directory, options, CreateProgress(), token,
-            format?.IsLive, RecordingEvents(token), format?.Headers, selection);
+            format?.IsLive, RecordingEvents(token), format?.Headers, selection, title: format?.Title);
         await FinishRecordingAsync(recording, directory, settings);
     }, allowNetworkPreview: _input is { Source.Scheme: not ("rtp" or "udp") });
 
@@ -718,7 +719,7 @@ public sealed partial class MediaPanel : UserControl
             SetStatus("正在下载音频", "yt-dlp 正在下载所选音轨并准备 M4A 文件。");
             string file = await _webAnalyzer.DownloadAudioAsync(audio, work.FullName, _ffmpegPath, token);
             token.ThrowIfCancellationRequested();
-            return await Task.Run(() => MediaService.SaveDownloadedAudio(file, directory, DateTime.Now), token);
+            return await Task.Run(() => MediaService.SaveDownloadedAudio(file, directory, DateTime.Now, audio.Title), token);
         }
         catch (MediaPublishException) { preserveDownload = true; throw; }
         finally { if (!preserveDownload) DeleteWebAudioFiles(work); }

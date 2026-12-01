@@ -14,6 +14,9 @@ namespace LiveRecorder.Core;
 /// <param name="IsLive">解析时媒体是否为直播。</param>
 public sealed record WebVideoLink(string Label, string Url, bool AudioOnly, string PageUrl, string? FormatId, bool IsLive)
 {
+    /// <summary>提取到的媒体标题。未提供时为空。</summary>
+    public string? Title { get; init; }
+
     /// <summary>访问该媒体地址时允许转发的请求头。没有声明时为空。</summary>
     public MediaRequestHeaders? Headers { get; init; }
 
@@ -285,6 +288,7 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
         }
 
         string? page = StringProperty(media, "webpage_url");
+        string? title = StringProperty(media, "title");
         string pageUrl = page is not null && IsHttpUrl(page) ? page : address;
         bool isLive = media.TryGetProperty("is_live", out JsonElement live) && live.ValueKind == JsonValueKind.True;
         var candidates = new List<(WebVideoLink Link, int Order)>();
@@ -303,7 +307,7 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
         WebVideoLink[] links = candidates.AsEnumerable().Reverse().OrderBy(item => item.Order)
             .Where(item => seen.Add((item.Link.Url, item.Link.AudioOnly ? item.Link.FormatId : null)))
             .Select(item => item.Link).ToArray();
-        return new WebVideoAnalysis(StringProperty(media, "title") ?? "视频", links);
+        return new WebVideoAnalysis(string.IsNullOrWhiteSpace(title) ? "视频" : title, links);
 
         void AddFormat(JsonElement format)
         {
@@ -334,6 +338,7 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
             candidates.Add((new WebVideoLink(label, url, video == "none", pageUrl, formatId, isLive)
             {
                 Headers = MediaRequestHeaders.FromExtractor(ReadHeaders(format), ReadHeaders(media)),
+                Title = title,
                 IsDirectFlac = video == "none" && extension == "flac" && protocol is null or "http" or "https",
                 CookieBrowser = cookieBrowser,
                 CookieFile = cookieFile

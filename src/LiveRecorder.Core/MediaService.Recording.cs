@@ -93,14 +93,15 @@ public sealed partial class MediaService
     /// <param name="events">可选的断流和恢复事件接收方。</param>
     /// <param name="headers">可选的媒体请求头。</param>
     /// <param name="selection">同一媒体源已经选定的网络入口。</param>
+    /// <param name="title">可用于分片目录命名的网页媒体标题。</param>
     /// <returns>返回各录制目录和终止原因。取消时若已有有效分片，仍返回已录制结果。</returns>
     /// <exception cref="ArgumentOutOfRangeException">分片目标时长小于一秒。</exception>
     /// <exception cref="OperationCanceledException">取消时尚未保存有效分片。</exception>
     public Task<RecordingResult> RecordAsync(Uri source, string directory, RecordingOptions options, IProgress<MediaProgress>? progress,
         CancellationToken token, bool? live = null, IProgress<RecordingEvent>? events = null, MediaRequestHeaders? headers = null,
-        NetworkMediaSelection? selection = null) =>
+        NetworkMediaSelection? selection = null, string? title = null) =>
         RecordSessionAsync(NetworkInput(selection?.Source ?? source, headers: headers), source, live, directory,
-            options, progress, token, events, headers, selection);
+            options, progress, token, events, headers, selection, title);
 
     /// <summary>使用分开的录制设置参数，从本地 SDP 描述的 RTP 或 UDP 会话录制。</summary>
     /// <param name="path">有效的本地 SDP 文件路径。</param>
@@ -142,7 +143,7 @@ public sealed partial class MediaService
 
     private async Task<RecordingResult> RecordSessionAsync(string[] input, Uri? source, bool? live, string directory,
         RecordingOptions options, IProgress<MediaProgress>? progress, CancellationToken token, IProgress<RecordingEvent>? events,
-        MediaRequestHeaders? headers, NetworkMediaSelection? selection = null)
+        MediaRequestHeaders? headers, NetworkMediaSelection? selection = null, string? title = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(options.PartDurationSeconds, 1);
         token.ThrowIfCancellationRequested();
@@ -272,7 +273,7 @@ public sealed partial class MediaService
                         "-rw_timeout", DefaultTimeoutMicroseconds.ToString(CultureInfo.InvariantCulture), "-i", Path.GetFullPath(tailPlaylist)];
                 }
                 attempt = await RecordSegmentAsync(executable, attemptInput, directory, options, progress, token, onRestored,
-                    startupWait < attemptStall ? startupWait : attemptStall, attemptStall, http, program).ConfigureAwait(false);
+                    startupWait < attemptStall ? startupWait : attemptStall, attemptStall, http, program, title).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             finally
@@ -409,7 +410,7 @@ public sealed partial class MediaService
 
     private async Task<RecordingAttempt> RecordSegmentAsync(string executable, string[] input, string directory, RecordingOptions options,
         IProgress<MediaProgress>? progress, CancellationToken token, Action<DateTimeOffset, string>? onRestored,
-        TimeSpan startupWait, TimeSpan stall, bool trackHls, int? program)
+        TimeSpan startupWait, TimeSpan stall, bool trackHls, int? program, string? title)
     {
         string? recordingDirectory = null;
         string[] codecs = ["-c", "copy"];
@@ -534,7 +535,7 @@ public sealed partial class MediaService
         string BeginFolder()
         {
             DateTimeOffset started = DateTimeOffset.Now;
-            recordingDirectory = CreateRecordingDirectory(directory, started.LocalDateTime);
+            recordingDirectory = CreateRecordingDirectory(directory, started.LocalDateTime, title);
             onRestored?.Invoke(started, recordingDirectory);
             onRestored = null;
             return recordingDirectory;
