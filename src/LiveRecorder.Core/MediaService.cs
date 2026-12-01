@@ -303,7 +303,7 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
         debug?.Write("Download", $"交由 FFmpeg 原流封装 · 容器=Matroska · HLS={selection.IsHls} · 节目={selection.Program}。");
         DateTime started = DateTime.Now;
         string output = Path.Combine(Path.GetFullPath(directory), OutputName("video", started, title) + ".mkv");
-        return await WriteMediaAsync(output, NetworkInput(selection.Source, hls: httpSource, headers: headers), ["-c", "copy"], "matroska", progress, token,
+        return await WriteMediaAsync(output, NetworkInput(selection.Source, hls: selection.IsHls, headers: headers), ["-c", "copy"], "matroska", progress, token,
             audioName: OutputName("audio", started, title), program: selection.Program).ConfigureAwait(false);
     }
 

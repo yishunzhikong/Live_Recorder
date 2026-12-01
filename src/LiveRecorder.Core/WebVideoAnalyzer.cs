@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
@@ -16,6 +17,9 @@ public sealed record WebVideoLink(string Label, string Url, bool AudioOnly, stri
 {
     /// <summary>提取到的媒体标题。未提供时为空。</summary>
     public string? Title { get; init; }
+
+    /// <summary>已知的点播时长，单位毫秒。直播或时长未知时为空。</summary>
+    public long? DurationMilliseconds { get; init; }
 
     /// <summary>该格式只有视频轨道，需要搭配音轨才能同时播放画面和声音。</summary>
     public bool VideoOnly { get; init; }
@@ -42,7 +46,11 @@ public sealed record WebVideoLink(string Label, string Url, bool AudioOnly, stri
 /// <summary>表示一次网页媒体分析得到的标题和格式列表。</summary>
 /// <param name="Title">页面媒体标题。</param>
 /// <param name="Links">通过筛选的可播放或可下载格式。</param>
-public sealed record WebVideoAnalysis(string Title, IReadOnlyList<WebVideoLink> Links);
+public sealed record WebVideoAnalysis(string Title, IReadOnlyList<WebVideoLink> Links)
+{
+    /// <summary>yt-dlp 是否报告 YouTube 播放器校验失败，部分格式可能缺失。</summary>
+    public bool YoutubeChallengeFailed { get; init; }
+}
 
 /// <summary>调用 yt-dlp 解析网页格式，并为所选音轨提供下载和预览。</summary>
 /// <param name="executable">yt-dlp 可执行文件路径。</param>
@@ -84,6 +92,10 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
         {
             await WaitForSuccessAsync(process, errors, "yt-dlp 无法分析此网页。", timeout.Token, snapshot is null).ConfigureAwait(false);
             WebVideoAnalysis analysis = Parse((await output.ConfigureAwait(false)).RootElement, address, cookieBrowser, cookieFile);
+            string diagnostics = await errors.ConfigureAwait(false);
+            if (diagnostics.Contains("[youtube]", StringComparison.OrdinalIgnoreCase) &&
+                diagnostics.Contains("challenge solving failed", StringComparison.OrdinalIgnoreCase))
+                analysis = analysis with { YoutubeChallengeFailed = true };
             if (debug?.Enabled == true)
                 debug.Write("yt-dlp", $"格式提取完成 · 格式数={analysis.Links.Count} · 音频格式数={analysis.Links.Count(link => link.AudioOnly)} · 含直播格式={analysis.Links.Any(link => link.IsLive)} · 耗时={Stopwatch.GetElapsedTime(started).TotalSeconds:F2} 秒。");
             return analysis;
@@ -140,6 +152,64 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
         }
     }
 
+    /// <summary>下载点播的两个指定格式，由 yt-dlp 使用各自的协议取流并原码合并。</summary>
+    /// <param name="tracks">网页中选定的点播音视频格式。</param>
+    /// <param name="directory">用于等待合并完成的临时目录。</param>
+    /// <param name="ffmpeg">执行原码合并的 FFmpeg 路径。</param>
+    /// <param name="progress">可选的当前轨道下载进度接收方。</param>
+    /// <param name="token">用于取消下载的令牌。</param>
+    /// <returns>已合并的 MKV 路径。</returns>
+    public async Task<string> DownloadVodTracksAsync(WebVideoTrackPair tracks, string directory, string? ffmpeg,
+        IProgress<MediaProgress>? progress, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        WebVideoLink video = tracks.Video;
+        if (tracks.IsLive || string.IsNullOrWhiteSpace(video.FormatId) || string.IsNullOrWhiteSpace(tracks.Audio.FormatId))
+            throw new ArgumentException("点播下载需要已选中的音频和视频格式。", nameof(tracks));
+        using CookieSnapshot? snapshot = CopyCookieFile(video.CookieFile);
+        string format = FormatFilter(video.FormatId) + "+" + FormatFilter(tracks.Audio.FormatId);
+        using var process = new Process
+        {
+            StartInfo = CreateStartInfo(
+                ["--format", format, "--ffmpeg-location", ToolProcess.RequireExecutable(ffmpeg, "FFmpeg"),
+                    "--downloader", "native", "--abort-on-unavailable-fragments", "--merge-output-format", "mkv",
+                    "--output", "video.%(ext)s", "--quiet", "--progress", "--newline", "--progress-delta", "0.5",
+                    "--progress-template", "download:%(progress.downloaded_bytes)s|%(progress.total_bytes,progress.total_bytes_estimate)s"],
+                video.PageUrl, video.CookieBrowser, snapshot?.Path, directory)
+        };
+        Start(process);
+        debug?.Write("yt-dlp", "使用点播下载流程获取所选音视频轨道。");
+        Task output = ReadDownloadProgressAsync(process.StandardOutput, progress);
+        Task<string> errors = ToolProcess.ReadDiagnosticTailAsync(process.StandardError);
+        try
+        {
+            await WaitForSuccessAsync(process, errors, "yt-dlp 无法下载并合并所选点播格式。", token, snapshot is null).ConfigureAwait(false);
+            string path = Path.Combine(directory, "video.mkv");
+            if (!File.Exists(path) || new FileInfo(path).Length == 0)
+                throw new InvalidDataException("yt-dlp 没有生成合并后的 MKV 文件。");
+            return path;
+        }
+        finally
+        {
+            ToolProcess.Stop(process);
+            await Task.WhenAll(output, errors).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task ReadDownloadProgressAsync(StreamReader reader, IProgress<MediaProgress>? progress)
+    {
+        while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+        {
+            int separator = line.IndexOf('|');
+            if (separator >= 0 && long.TryParse(line.AsSpan(0, separator), NumberStyles.None, CultureInfo.InvariantCulture, out long bytes))
+            {
+                long? total = long.TryParse(line.AsSpan(separator + 1), NumberStyles.None, CultureInfo.InvariantCulture, out long size)
+                    ? size : null;
+                progress?.Report(new MediaProgress(Bytes: bytes, TotalBytes: total));
+            }
+        }
+    }
+
     /// <summary>重新提取所选音轨，并将音频通过管道提供给预览播放器。</summary>
     /// <param name="link">分析时选中的纯音频格式。</param>
     /// <param name="ffmpeg">非原始 FLAC 音轨供流使用的 FFmpeg 可执行文件路径。</param>
@@ -187,8 +257,13 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
     {
         if (!link.AudioOnly || string.IsNullOrWhiteSpace(link.FormatId) || !IsHttpUrl(link.PageUrl))
             throw new ArgumentException("请重新分析网页并选择有效的音频格式。");
-        string formatId = link.FormatId.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal);
-        return ["--format", $"best*[format_id='{formatId}']", "--no-simulate", "--abort-on-unavailable-fragments"];
+        return ["--format", FormatFilter(link.FormatId), "--no-simulate", "--abort-on-unavailable-fragments"];
+    }
+
+    private static string FormatFilter(string formatId)
+    {
+        string escaped = formatId.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal);
+        return $"best*[format_id='{escaped}']";
     }
 
     /// <summary>构造 yt-dlp 进程参数，并指定 Cookie 来源。</summary>
@@ -296,7 +371,17 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
         string? page = StringProperty(media, "webpage_url");
         string? title = StringProperty(media, "title");
         string pageUrl = page is not null && IsHttpUrl(page) ? page : address;
-        bool isLive = media.TryGetProperty("is_live", out JsonElement live) && live.ValueKind == JsonValueKind.True;
+        string? liveStatus = StringProperty(media, "live_status");
+        bool isLive = liveStatus switch
+        {
+            "is_live" => true,
+            "not_live" or "was_live" or "post_live" or "is_upcoming" => false,
+            _ => media.TryGetProperty("is_live", out JsonElement live) && live.ValueKind == JsonValueKind.True
+        };
+        long? duration = !isLive && media.TryGetProperty("duration", out JsonElement length) &&
+            length.ValueKind == JsonValueKind.Number && length.TryGetDouble(out double seconds) &&
+            seconds >= 0.001 && seconds < TimeSpan.MaxValue.TotalSeconds
+            ? (long)Math.Round(seconds * 1000) : null;
         var candidates = new List<(WebVideoLink Link, int Order)>();
         if (media.TryGetProperty("formats", out JsonElement formats) && formats.ValueKind == JsonValueKind.Array)
         {
@@ -346,6 +431,7 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
             {
                 Headers = MediaRequestHeaders.FromExtractor(ReadHeaders(format), ReadHeaders(media)),
                 Title = title,
+                DurationMilliseconds = duration,
                 VideoOnly = video != "none" && audio == "none",
                 ManifestStreamIndex = protocol == "http_dash_segments" &&
                     format.TryGetProperty("manifest_stream_number", out JsonElement streamIndex) &&

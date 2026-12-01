@@ -20,7 +20,8 @@ public sealed partial class MediaService
     public PreviewStream OpenWebTrackPreview(WebVideoTrackPair tracks, CancellationToken token)
     {
         var start = ToolProcess.CreateStartInfo(ToolProcess.RequireExecutable(ffmpeg, "FFmpeg"), cacheDirectory);
-        string[] arguments = ["-hide_banner", "-loglevel", "warning", "-nostdin", .. WebTrackInputs(tracks, pace: !tracks.IsLive),
+        // 预览由 VLC 按时间戳播放。FFmpeg 及时填充管道，避免两个输入同时限速而耗尽播放器缓存。
+        string[] arguments = ["-hide_banner", "-loglevel", "warning", "-nostdin", .. WebTrackInputs(tracks, []),
             .. MapWebTracks(tracks), "-c", "copy", "-f", "matroska", "-cluster_time_limit", "500", "-flush_packets", "1", "pipe:1"];
         foreach (string argument in arguments)
             start.ArgumentList.Add(argument);
@@ -32,11 +33,41 @@ public sealed partial class MediaService
     /// <param name="directory">成品目录。</param>
     /// <param name="progress">可选的进度接收方。</param>
     /// <param name="token">用于取消下载的令牌。</param>
+    /// <param name="analyzer">可用于按格式重新提取并下载点播轨道的 yt-dlp 服务。</param>
     /// <returns>发布后的 MKV 文件路径。</returns>
     public Task<string> DownloadWebTracksAsync(WebVideoTrackPair tracks, string directory, IProgress<MediaProgress>? progress,
-        CancellationToken token) =>
-        WriteMediaAsync(NewOutput(directory, "video", ".mkv", tracks.Video.Title), WebTrackInputs(tracks, pace: false),
+        CancellationToken token, WebVideoAnalyzer? analyzer = null)
+    {
+        if (!tracks.IsLive && analyzer is not null &&
+            !string.IsNullOrWhiteSpace(tracks.Video.FormatId) && !string.IsNullOrWhiteSpace(tracks.Audio.FormatId))
+            return DownloadVodAsync(tracks, directory, analyzer, progress, token);
+
+        return WriteMediaAsync(NewOutput(directory, "video", ".mkv", tracks.Video.Title), WebTrackInputs(tracks, []),
             ["-c", "copy"], "matroska", progress, token, mapping: MapWebTracks(tracks));
+    }
+
+    private async Task<string> DownloadVodAsync(WebVideoTrackPair tracks, string directory, WebVideoAnalyzer analyzer,
+        IProgress<MediaProgress>? progress, CancellationToken token)
+    {
+        DirectoryInfo staging = Directory.CreateDirectory(Path.Combine(cacheDirectory, $"web-video-{Guid.NewGuid():N}"));
+        bool preserve = false;
+        try
+        {
+            string file = await analyzer.DownloadVodTracksAsync(tracks, staging.FullName, ffmpeg, progress, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            return MediaOutput.Publish(file, directory, OutputName("video", DateTime.Now, tracks.Video.Title), ".mkv");
+        }
+        catch (MediaPublishException) { preserve = true; throw; }
+        finally
+        {
+            if (!preserve)
+            {
+                try { staging.Delete(recursive: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { debug?.Write("Download", $"无法清理点播缓存目录 · 错误类型={ex.GetType().Name}。"); }
+            }
+        }
+    }
 
     /// <summary>将选中的独立音视频原码写入同一组 Matroska 录制分片。</summary>
     /// <param name="tracks">选中的音视频轨道。</param>
@@ -48,15 +79,12 @@ public sealed partial class MediaService
     /// <returns>已经保存的录制分片目录。</returns>
     public Task<RecordingResult> RecordWebTracksAsync(WebVideoTrackPair tracks, string directory, RecordingOptions options,
         IProgress<MediaProgress>? progress, CancellationToken token, IProgress<RecordingEvent>? events = null) =>
-        RecordSessionAsync(WebTrackInputs(tracks, pace: !tracks.IsLive), null, tracks.IsLive, directory, options, progress,
+        RecordSessionAsync(WebTrackInputs(tracks, tracks.IsLive ? [] : ["-re"]), null, tracks.IsLive, directory, options, progress,
             token, events, null, title: tracks.Video.Title, webTrackMapping: MapWebTracks(tracks));
 
-    private static string[] WebTrackInputs(WebVideoTrackPair tracks, bool pace)
-    {
-        string[] rate = pace ? ["-re"] : [];
-        return [.. rate, .. NetworkInput(ParseSource(tracks.Video.Url), headers: tracks.Video.Headers),
+    private static string[] WebTrackInputs(WebVideoTrackPair tracks, string[] rate) =>
+        [.. rate, .. NetworkInput(ParseSource(tracks.Video.Url), headers: tracks.Video.Headers),
             .. rate, .. NetworkInput(ParseSource(tracks.Audio.Url), headers: tracks.Audio.Headers)];
-    }
 
     private static string[] MapWebTracks(WebVideoTrackPair tracks) =>
         ["-map", StreamSpecifier(tracks.Video, 0, "V:0"), "-map", StreamSpecifier(tracks.Audio, 1, "a:0"), "-sn", "-dn"];

@@ -45,7 +45,8 @@ public sealed partial class MediaPanel
     {
         public Uri? NetworkSource { get; } = networkSource;
         public WebVideoLink? WebFormat { get; } = webFormat;
-        public bool HasFixedDuration { get; set; } = networkSource is null && webFormat is null;
+        public bool HasFixedDuration { get; set; } = webFormat is { AudioOnly: false, DurationMilliseconds: > 0 } ||
+            networkSource is null && webFormat is null;
         public MediaService.NetworkMediaSelection? Selection { get; set; }
         public CancellationTokenSource Cancellation { get; } = new();
         public Task Startup { get; set; } = Task.CompletedTask;
@@ -170,7 +171,8 @@ public sealed partial class MediaPanel
         {
             await OpenPreviewAsync("音视频预览", null, (vlc, session) =>
                 // VLC 自带的 Matroska 解封装器可能无法打开不可寻址的管道。
-                session.FromStream(vlc, _media.OpenWebTrackPreview(pair, session.Cancellation.Token), ":demux=avformat"), pair.Video);
+                session.FromStream(vlc, _media.OpenWebTrackPreview(pair, session.Cancellation.Token), ":demux=avformat",
+                    pair.IsLive ? ":file-caching=300" : ":file-caching=1800"), pair.Video);
             return;
         }
         if (input.WebFormat is { AudioOnly: true } audio)
@@ -357,7 +359,7 @@ public sealed partial class MediaPanel
             if (input is not null)
             {
                 session.Selection = await SelectInputAsync(input, token);
-                session.HasFixedDuration = session.Selection?.HasFixedDuration == true && format?.IsLive != true;
+                session.HasFixedDuration |= session.Selection?.HasFixedDuration == true && format?.IsLive != true;
             }
             string[] display = await _videoSurface.Task.WaitAsync(TimeSpan.FromSeconds(8), token);
             token.ThrowIfCancellationRequested();
@@ -498,9 +500,10 @@ public sealed partial class MediaPanel
         _debug?.Write("Playback", $"播放状态变化 · 状态={player.State} · 自然结束={ended} · 媒体位置={player.Time} 毫秒。");
         _previewClock?.Stop();
         SetPreviewPlayButton(false);
-        if (ended && session.HasFixedDuration && player.Length > 0)
+        long duration = PreviewDuration(session, player);
+        if (ended && duration > 0)
         {
-            PreviewTime.Text = $"{FormatTime(player.Length)} / {FormatTime(player.Length)}";
+            PreviewTime.Text = $"{FormatTime(duration)} / {FormatTime(duration)}";
             SetSeekPosition(PreviewSeek.Maximum);
         }
         else if (player.State == VLCState.Paused)
@@ -536,7 +539,7 @@ public sealed partial class MediaPanel
     private void RefreshPreviewTimeline(PreviewSession session, MediaPlayer player)
     {
         long elapsed = Math.Max(0, player.Time);
-        long duration = session.HasFixedDuration ? player.Length : 0;
+        long duration = PreviewDuration(session, player);
         PreviewSeek.IsEnabled = player.IsSeekable && duration > 0;
         string time = duration > 0 ? $"{FormatTime(elapsed)} / {FormatTime(duration)}" : FormatTime(elapsed);
         if (time != PreviewTime.Text)
@@ -544,6 +547,11 @@ public sealed partial class MediaPanel
         if (!_draggingSeek)
             SetSeekPosition(duration > 0 ? elapsed * PreviewSeek.Maximum / duration : 0);
     }
+
+    private static long PreviewDuration(PreviewSession session, MediaPlayer player) =>
+        session.HasFixedDuration
+            ? (session.WebFormat is { AudioOnly: false } video ? video.DurationMilliseconds : null) ?? player.Length
+            : 0;
 
     private static string FormatTime(long milliseconds)
     {
@@ -565,8 +573,9 @@ public sealed partial class MediaPanel
         {
             double position = e.NewValue / PreviewSeek.Maximum;
             player.Position = (float)position;
-            if (player.State == VLCState.Paused && player.Length > 0)
-                PreviewTime.Text = $"{FormatTime((long)(player.Length * position))} / {FormatTime(player.Length)}";
+            long duration = PreviewDuration(_preview, player);
+            if (player.State == VLCState.Paused && duration > 0)
+                PreviewTime.Text = $"{FormatTime((long)(duration * position))} / {FormatTime(duration)}";
         }
     }
 

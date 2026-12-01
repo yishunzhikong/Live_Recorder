@@ -150,7 +150,10 @@ public sealed partial class MainWindow
                 cookieFile: useCookieFile ? PortableStorage.CookieFile : null);
             WebVideoTitle.Text = result.Title;
             SetWebFormats(result.Links);
-            MediaPane.SetStatus("分析完成", $"找到 {result.Links.Count} 条媒体直链。点击右侧「预览链接」播放所选格式。");
+            string detail = $"找到 {result.Links.Count} 条媒体直链。点击右侧「预览链接」播放所选格式。";
+            if (result.YoutubeChallengeFailed)
+                detail += " yt-dlp 未能完成 YouTube 播放器校验，部分格式或取流速度可能受限。";
+            MediaPane.SetStatus("分析完成", detail, result.YoutubeChallengeFailed ? LogLevel.Warning : LogLevel.Information);
         }
         catch
         {

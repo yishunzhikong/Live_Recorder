@@ -194,7 +194,7 @@ public sealed partial class MediaPanel : UserControl
         Input input = RequireSource();
         if (input.Tracks is { } pair)
         {
-            string merged = await _media.DownloadWebTracksAsync(pair, OutputDirectory(), CreateProgress(), token);
+            string merged = await _media.DownloadWebTracksAsync(pair, OutputDirectory(), CreateProgress(), token, _webAnalyzer);
             ShowOutput("下载完成", merged);
             return;
         }
