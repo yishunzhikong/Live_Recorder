@@ -15,7 +15,13 @@ public sealed partial class MediaPanel : UserControl
     /// <summary>左栏选中的直链及该格式的可选请求信息。</summary>
     /// <param name="Source">已校验的媒体直链。</param>
     /// <param name="WebFormat">解析得到的音视频、直播和请求头信息。手动输入直链时可为空。</param>
-    internal sealed record Input(Uri Source, WebVideoLink? WebFormat);
+    internal sealed record Input(Uri Source, WebVideoLink? WebFormat, WebVideoTrackPair? Tracks = null)
+    {
+        /// <summary>用于在界面显示或复制的所选媒体地址。</summary>
+        public string DirectLinks => Tracks is { } pair
+            ? $"视频：{pair.Video.Url}{Environment.NewLine}音频：{pair.Audio.Url}"
+            : Source.AbsoluteUri;
+    }
 
     private readonly SemaphoreSlim _sourceLock = new(1);
     private Input? _input;
@@ -186,6 +192,12 @@ public sealed partial class MediaPanel : UserControl
     private async void Download_Click(object sender, RoutedEventArgs e) => await RunAsync("下载中", async token =>
     {
         Input input = RequireSource();
+        if (input.Tracks is { } pair)
+        {
+            string merged = await _media.DownloadWebTracksAsync(pair, OutputDirectory(), CreateProgress(), token);
+            ShowOutput("下载完成", merged);
+            return;
+        }
         if (input.WebFormat is { AudioOnly: true } audio)
         {
             string audioFile = await DownloadWebAudioAsync(audio, OutputDirectory(), token);
@@ -209,8 +221,14 @@ public sealed partial class MediaPanel : UserControl
         if (source.Scheme is "rtp" or "udp")
             await ReleaseDatagramPreviewAsync(source);
         WebVideoLink? format = input.WebFormat;
-        MediaService.NetworkMediaSelection? selection = await SelectInputAsync(input, token);
         RecordingOptions options = CreateRecordingOptions(settings, format is null);
+        if (input.Tracks is { } pair)
+        {
+            RecordingResult paired = await _media.RecordWebTracksAsync(pair, directory, options, CreateProgress(), token, RecordingEvents(token));
+            await FinishRecordingAsync(paired, directory, settings);
+            return;
+        }
+        MediaService.NetworkMediaSelection? selection = await SelectInputAsync(input, token);
         RecordingResult recording = await _media.RecordAsync(source, directory, options, CreateProgress(), token,
             format?.IsLive, RecordingEvents(token), format?.Headers, selection, title: format?.Title);
         await FinishRecordingAsync(recording, directory, settings);
@@ -741,9 +759,9 @@ public sealed partial class MediaPanel : UserControl
         try
         {
             var data = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
-            data.SetText(input.Source.AbsoluteUri);
+            data.SetText(input.DirectLinks);
             Clipboard.SetContent(data);
-            SetStatus("已复制直链", "可粘贴到其他播放器或下载工具。");
+            SetStatus("已复制直链", input.Tracks is null ? "可粘贴到其他播放器或下载工具。" : "已复制所选视频和音频的两个地址。");
         }
         catch (Exception ex) { SetStatus("无法复制直链", ex.Message, LogLevel.Error, ex); }
     }

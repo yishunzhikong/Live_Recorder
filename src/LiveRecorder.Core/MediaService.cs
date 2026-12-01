@@ -476,7 +476,8 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
     // FFmpeg 先写便携缓存。任务仍有效且文件完整写出后才移到成品路径。
     private async Task<string> WriteMediaAsync(string output, string[] input, string[] codecs, string format,
         IProgress<MediaProgress>? progress, CancellationToken token,
-        Func<Stream, CancellationToken, Task>? writeInput = null, string? audioName = null, int? program = null)
+        Func<Stream, CancellationToken, Task>? writeInput = null, string? audioName = null, int? program = null,
+        string[]? mapping = null)
     {
         string directory = Path.GetDirectoryName(output)!;
         Directory.CreateDirectory(cacheDirectory);
@@ -490,7 +491,7 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
             if (debug?.Enabled == true)
                 debug.Write("Media", $"写入媒体 · 容器={format} · 节目={program} · 编码参数={string.Join(' ', codecs)}。");
             await FfmpegProcess.RunAsync(ffmpeg, cacheDirectory,
-                ["-n", .. input, .. MapStreams(program), .. codecs, .. containerOptions, "-f", format, partial],
+                ["-n", .. input, .. (mapping ?? MapStreams(program)), .. codecs, .. containerOptions, "-f", format, partial],
                 progress, token, writeInput: writeInput, videoWritten: noteVideo, debug: debug).ConfigureAwait(false);
             if (!File.Exists(partial) || new FileInfo(partial).Length == 0)
                 throw new InvalidOperationException("FFmpeg 没有生成输出文件。");

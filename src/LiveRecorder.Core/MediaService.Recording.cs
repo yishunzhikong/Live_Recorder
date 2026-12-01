@@ -143,7 +143,7 @@ public sealed partial class MediaService
 
     private async Task<RecordingResult> RecordSessionAsync(string[] input, Uri? source, bool? live, string directory,
         RecordingOptions options, IProgress<MediaProgress>? progress, CancellationToken token, IProgress<RecordingEvent>? events,
-        MediaRequestHeaders? headers, NetworkMediaSelection? selection = null, string? title = null)
+        MediaRequestHeaders? headers, NetworkMediaSelection? selection = null, string? title = null, string[]? webTrackMapping = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(options.PartDurationSeconds, 1);
         token.ThrowIfCancellationRequested();
@@ -273,7 +273,7 @@ public sealed partial class MediaService
                         "-rw_timeout", DefaultTimeoutMicroseconds.ToString(CultureInfo.InvariantCulture), "-i", Path.GetFullPath(tailPlaylist)];
                 }
                 attempt = await RecordSegmentAsync(executable, attemptInput, directory, options, progress, token, onRestored,
-                    startupWait < attemptStall ? startupWait : attemptStall, attemptStall, http, program, title).ConfigureAwait(false);
+                    startupWait < attemptStall ? startupWait : attemptStall, attemptStall, http, program, title, webTrackMapping).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             finally
@@ -281,9 +281,10 @@ public sealed partial class MediaService
                 if (tailPlaylist is not null)
                     File.Delete(tailPlaylist);
             }
-            hls |= attempt.Hls;
+            // 两路网页轨道使用自己的 URL，重连时一起打开，不套用单入口 HLS 的分片索引。
+            hls |= webTrackMapping is null && attempt.Hls;
             debug?.Write("Recording", $"录制尝试结束 · 分片={attempt.Folder?.PartCount ?? 0} · 断流超时={attempt.Stalled} · 错误类型={attempt.Error?.GetType().Name ?? "无"} · 已取消={token.IsCancellationRequested}。");
-            liveHls |= attempt.Hls && attempt.DurationUnknown;
+            liveHls |= webTrackMapping is null && attempt.Hls && attempt.DurationUnknown;
             if (attempt.Folder is { } recorded)
             {
                 folders.Add(recorded);
@@ -301,7 +302,7 @@ public sealed partial class MediaService
                 break;
             }
 
-            bool expectLive = live == true || !http || liveHls || (live is null && attempt.DurationUnknown);
+            bool expectLive = live == true || webTrackMapping is null && (!http || liveHls || live is null && attempt.DurationUnknown);
             bool recoverable = attempt.Stalled ||
                 (attempt.Error is FfmpegFailureException failure && IsRecoverable(failure, folders.Count > 0, expectLive || hls));
             debug?.Write("Recording", $"判定录制后续操作 · 视为直播={expectLive} · 可恢复={recoverable} · 已保存目录={folders.Count}。");
@@ -410,11 +411,11 @@ public sealed partial class MediaService
 
     private async Task<RecordingAttempt> RecordSegmentAsync(string executable, string[] input, string directory, RecordingOptions options,
         IProgress<MediaProgress>? progress, CancellationToken token, Action<DateTimeOffset, string>? onRestored,
-        TimeSpan startupWait, TimeSpan stall, bool trackHls, int? program, string? title)
+        TimeSpan startupWait, TimeSpan stall, bool trackHls, int? program, string? title, string[]? webTrackMapping)
     {
         string? recordingDirectory = null;
         string[] codecs = ["-c", "copy"];
-        string extension = RecordingParts.TransportExtension;
+        string extension = webTrackMapping is null ? RecordingParts.TransportExtension : RecordingParts.MatroskaExtension;
         var streams = new SourceEncodingInfo(program);
         bool convertVideo = false;
         bool convertAudio = false;
@@ -449,7 +450,8 @@ public sealed partial class MediaService
                     string pattern = Path.Combine(staging.Replace("%", "%%", StringComparison.Ordinal), "part-%08d" + extension);
                     watch.CancelAfter(startupWait);
                     Task recording = FfmpegProcess.RunAsync(executable, cacheDirectory,
-                        ["-loglevel", trackHls || statistics is not null ? "verbose" : "info", .. input, .. MapStreams(program), .. codecs,
+                        ["-loglevel", trackHls || statistics is not null ? "verbose" : "info", .. input,
+                            .. (webTrackMapping ?? MapStreams(program)), .. codecs,
                             "-f", "segment", "-segment_format", matroska ? "matroska" : "mpegts",
                             "-segment_format_options", matroska ? "flush_packets=1:cluster_time_limit=1000" : "flush_packets=1:mpegts_flags=+initial_discontinuity",
                             "-segment_time", options.PartDurationSeconds.ToString(CultureInfo.InvariantCulture),
@@ -468,7 +470,7 @@ public sealed partial class MediaService
                     stalled = watch.IsCancellationRequested && !token.IsCancellationRequested;
                     break;
                 }
-                catch (RecordingMuxException ex)
+                catch (RecordingMuxException ex) when (webTrackMapping is null)
                 {
                     debug?.Write("Recording", $"封装拒绝轨道 · 扩展名={extension} · 轨道={(ex.Video ? "视频" : "音频")}，准备切换封装或转码。");
                     foreach (string part in Directory.EnumerateFiles(staging, "part-*" + extension))

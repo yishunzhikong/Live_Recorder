@@ -91,8 +91,11 @@
                                     </StackPanel>
                                     <Button x:Name="AnalyzeWebButton" Content="分析链接" Click="AnalyzeWeb_Click" />
                                     <TextBlock x:Name="WebVideoTitle" TextWrapping="Wrap" />
-                                    <ComboBox x:Name="WebFormatBox" Header="媒体格式" DisplayMemberPath="Label"
-                                              PlaceholderText="选择格式" HorizontalAlignment="Stretch" IsEnabled="False"
+                                    <ComboBox x:Name="WebVideoFormatBox" Header="视频格式" DisplayMemberPath="Label"
+                                              PlaceholderText="没有视频格式" HorizontalAlignment="Stretch" IsEnabled="False"
+                                              SelectionChanged="WebFormat_SelectionChanged" />
+                                    <ComboBox x:Name="WebAudioFormatBox" Header="音频格式" DisplayMemberPath="Label"
+                                              PlaceholderText="没有音频格式" HorizontalAlignment="Stretch" IsEnabled="False"
                                               SelectionChanged="WebFormat_SelectionChanged" />
                                     <TextBox x:Name="WebLinkBox" Header="直链" IsReadOnly="True" TextWrapping="Wrap"
                                              Height="60" PlaceholderText="所选格式的地址将在这里显示" />

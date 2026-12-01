@@ -166,6 +166,13 @@ public sealed partial class MediaPanel
             return;
         }
 
+        if (input.Tracks is { } pair)
+        {
+            await OpenPreviewAsync("音视频预览", null, (vlc, session) =>
+                // VLC 自带的 Matroska 解封装器可能无法打开不可寻址的管道。
+                session.FromStream(vlc, _media.OpenWebTrackPreview(pair, session.Cancellation.Token), ":demux=avformat"), pair.Video);
+            return;
+        }
         if (input.WebFormat is { AudioOnly: true } audio)
         {
             await PreviewWebAudioAsync(audio);

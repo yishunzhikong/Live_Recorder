@@ -17,6 +17,12 @@ public sealed record WebVideoLink(string Label, string Url, bool AudioOnly, stri
     /// <summary>提取到的媒体标题。未提供时为空。</summary>
     public string? Title { get; init; }
 
+    /// <summary>该格式只有视频轨道，需要搭配音轨才能同时播放画面和声音。</summary>
+    public bool VideoOnly { get; init; }
+
+    /// <summary>DASH 清单中对应格式的 FFmpeg 流索引。直链或未知时为空。</summary>
+    public int? ManifestStreamIndex { get; init; }
+
     /// <summary>访问该媒体地址时允许转发的请求头。没有声明时为空。</summary>
     public MediaRequestHeaders? Headers { get; init; }
 
@@ -303,9 +309,10 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
             throw new InvalidDataException("yt-dlp 没有返回可用的 HTTP(S) 媒体直链。");
 
         // 视频按直链去重。音轨保留格式 ID，以便下载或预览时精确选轨。
-        var seen = new HashSet<(string Url, string? FormatId)>();
+        var seen = new HashSet<(string Url, bool AudioOnly, bool VideoOnly, string? FormatId)>();
         WebVideoLink[] links = candidates.AsEnumerable().Reverse().OrderBy(item => item.Order)
-            .Where(item => seen.Add((item.Link.Url, item.Link.AudioOnly ? item.Link.FormatId : null)))
+            .Where(item => seen.Add((item.Link.Url, item.Link.AudioOnly, item.Link.VideoOnly,
+                item.Link.AudioOnly || item.Link.ManifestStreamIndex is not null ? item.Link.FormatId : null)))
             .Select(item => item.Link).ToArray();
         return new WebVideoAnalysis(string.IsNullOrWhiteSpace(title) ? "视频" : title, links);
 
@@ -339,6 +346,11 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
             {
                 Headers = MediaRequestHeaders.FromExtractor(ReadHeaders(format), ReadHeaders(media)),
                 Title = title,
+                VideoOnly = video != "none" && audio == "none",
+                ManifestStreamIndex = protocol == "http_dash_segments" &&
+                    format.TryGetProperty("manifest_stream_number", out JsonElement streamIndex) &&
+                    streamIndex.ValueKind == JsonValueKind.Number && streamIndex.TryGetInt32(out int index) && index >= 0
+                    ? index : null,
                 IsDirectFlac = video == "none" && extension == "flac" && protocol is null or "http" or "https",
                 CookieBrowser = cookieBrowser,
                 CookieFile = cookieFile
