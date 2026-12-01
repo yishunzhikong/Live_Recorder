@@ -2,6 +2,7 @@
     x:Class="LiveRecorder.MediaPanel"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:LiveRecorder"
     xmlns:vlc="using:LibVLCSharp.Platforms.Windows">
     <Grid x:Name="RightLayout" SizeChanged="PreviewLayout_SizeChanged">
         <StackPanel x:Name="RightStack" Spacing="8">
@@ -81,7 +82,7 @@
                                     </Button.Flyout>
                                 </Button>
                             </StackPanel>
-                            <Slider x:Name="PreviewSeek" Grid.Column="1" VerticalAlignment="Center"
+                            <local:PreviewTimelineSlider x:Name="PreviewSeek" Grid.Column="1" VerticalAlignment="Center"
                                     Minimum="0" Maximum="1000" StepFrequency="1" IsThumbToolTipEnabled="False"
                                     IsEnabled="False" ValueChanged="PreviewSeek_Changed" AutomationProperties.Name="播放进度" />
                             <TextBlock x:Name="PreviewTime" Grid.Column="2" Text="0:00:00" FontSize="12"

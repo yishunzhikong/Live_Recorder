@@ -705,6 +705,8 @@ public sealed partial class MediaPanel
         long duration = PreviewDuration(session, player);
         if (session.WebTracks is { IsLive: false } && duration > 0)
         {
+            if (!_draggingSeek && !PreviewSeek.IsChangingFromInput)
+                return;
             long target = Math.Min((long)(duration * position), Math.Max(0, duration - 1));
             _pendingWebSeek = (session, target);
             PreviewTime.Text = $"{FormatTime(target)} / {FormatTime(duration)}";
