@@ -36,6 +36,8 @@ public sealed partial class MediaPanel
     private string? _lastResultFile;
     private bool _updatingSeek;
     private bool _draggingSeek;
+    private DispatcherQueueTimer? _webSeekTimer;
+    private (PreviewSession Session, long Position)? _pendingWebSeek;
 
     /// <summary>报告从预览卡片顶部到操作卡片底边的可见高度。</summary>
     internal event Action<double>? VisibleHeightChanged;
@@ -54,7 +56,9 @@ public sealed partial class MediaPanel
         public MediaPlayer? Player { get; set; }
         public StreamMediaInput? Input { get; set; }
         public FileStream? BufferedAudio { get; set; }
-        public DirectoryInfo? BufferedVideo { get; set; }
+        public WebVideoTrackPair? WebTracks { get; set; }
+        public long TimelineOffset { get; set; }
+        public bool PauseAfterSeek { get; set; }
         public PreviewStream? Producer { get; private set; }
         public bool Opened { get; set; }
         public long Started { get; } = Stopwatch.GetTimestamp();
@@ -72,7 +76,12 @@ public sealed partial class MediaPanel
     private void InitializePreviewControls()
     {
         PreviewSeek.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => _draggingSeek = true), true);
-        PointerEventHandler endDrag = (_, _) => _draggingSeek = false;
+        PointerEventHandler endDrag = (_, _) =>
+        {
+            _draggingSeek = false;
+            if (_pendingWebSeek is not null)
+                ScheduleWebSeek();
+        };
         PreviewSeek.AddHandler(UIElement.PointerReleasedEvent, endDrag, true);
         PreviewSeek.AddHandler(UIElement.PointerCanceledEvent, endDrag, true);
         PreviewSeek.AddHandler(UIElement.PointerCaptureLostEvent, endDrag, true);
@@ -170,16 +179,7 @@ public sealed partial class MediaPanel
 
         if (input.Tracks is { } pair)
         {
-            if (pair.CanDownloadVod && pair.Video.YoutubeChallengeFailed)
-            {
-                await PreviewBufferedWebVideoAsync(pair);
-                return;
-            }
-            await OpenPreviewAsync("音视频预览", null, (vlc, session) =>
-                // VLC 自带的 Matroska 解封装器可能无法打开不可寻址的管道。
-                session.FromStream(vlc, _media.OpenWebTrackPreview(pair, session.Cancellation.Token), ":demux=avformat",
-                    pair.IsLive ? ":file-caching=300" : ":file-caching=1800"), pair.Video,
-                pair.CanDownloadVod ? () => PreviewBufferedWebVideoAsync(pair) : null);
+            await PreviewWebTracksAsync(pair);
             return;
         }
         if (input.WebFormat is { AudioOnly: true } audio)
@@ -206,23 +206,22 @@ public sealed partial class MediaPanel
         }, format, input: input);
     }
 
-    /// <summary>直链受限时先准备完整点播缓存，再播放可寻址的原码 MKV。</summary>
+    /// <summary>为分离轨道建立在线预览，或从新的点播位置重新建立供流。</summary>
     /// <param name="tracks">当前选中的音视频轨道。</param>
+    /// <param name="start">整段媒体中的起播位置，单位毫秒。</param>
+    /// <param name="paused">定位前是否处于暂停状态。</param>
     /// <returns>预览启动任务。</returns>
-    private Task PreviewBufferedWebVideoAsync(WebVideoTrackPair tracks)
-    {
-        string? file = null;
-        return OpenPreviewAsync("音视频预览", null, (vlc, _) => new Media(vlc, file!, FromType.FromPath), tracks.Video,
-            prepareMedia: async session =>
-            {
-                PreviewMessage.Text = "正在缓冲点播音视频…";
-                session.BufferedVideo = Directory.CreateDirectory(Path.Combine(PortableStorage.CacheDirectory,
-                    $"preview-video-{Guid.NewGuid():N}"));
-                file = await _webAnalyzer.DownloadVodTracksAsync(tracks, session.BufferedVideo.FullName, _ffmpegPath,
-                    progress: null, session.Cancellation.Token);
-                session.HasFixedDuration = true;
-            });
-    }
+    private Task PreviewWebTracksAsync(WebVideoTrackPair tracks, long start = 0, bool paused = false) =>
+        OpenPreviewAsync("音视频预览", null, (vlc, session) =>
+        {
+            session.WebTracks = tracks;
+            session.TimelineOffset = start;
+            session.PauseAfterSeek = paused;
+            session.Replay = () => PreviewWebTracksAsync(tracks);
+            // VLC 自带的 Matroska 解封装器可能无法打开不可寻址的管道。
+            return session.FromStream(vlc, _media.OpenWebTrackPreview(tracks, session.Cancellation.Token, start), ":demux=avformat",
+                tracks.IsLive ? ":file-caching=300" : ":file-caching=1800");
+        }, tracks.Video);
 
     /// <summary>预览网页音轨，必要时用 yt-dlp 保留解析会话的请求条件。</summary>
     /// <param name="audio">用户选择的 yt-dlp 音轨。</param>
@@ -500,6 +499,11 @@ public sealed partial class MediaPanel
         _previewClock.Start();
         SetPreviewPlayButton(true);
         RefreshPreviewTimeline(session, player);
+        if (session.PauseAfterSeek)
+        {
+            session.PauseAfterSeek = false;
+            player.SetPause(true);
+        }
     }
 
     /// <summary>仅在确认预览源为纯音频时隐藏视频表面。</summary>
@@ -563,13 +567,15 @@ public sealed partial class MediaPanel
 
     private void RefreshPreviewTimeline(PreviewSession session, MediaPlayer player)
     {
-        long elapsed = Math.Max(0, player.Time);
         long duration = PreviewDuration(session, player);
-        PreviewSeek.IsEnabled = player.IsSeekable && duration > 0;
+        long elapsed = session.TimelineOffset + Math.Max(0, player.Time);
+        if (duration > 0)
+            elapsed = Math.Min(elapsed, duration);
+        PreviewSeek.IsEnabled = duration > 0 && (session.WebTracks is { IsLive: false } || player.IsSeekable);
         string time = duration > 0 ? $"{FormatTime(elapsed)} / {FormatTime(duration)}" : FormatTime(elapsed);
         if (time != PreviewTime.Text)
             PreviewTime.Text = time;
-        if (!_draggingSeek)
+        if (!_draggingSeek && _pendingWebSeek is null)
             SetSeekPosition(duration > 0 ? elapsed * PreviewSeek.Maximum / duration : 0);
     }
 
@@ -594,14 +600,49 @@ public sealed partial class MediaPanel
 
     private void PreviewSeek_Changed(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (!_updatingSeek && PreviewSeek.IsEnabled && _preview?.Player is { IsSeekable: true } player)
+        if (_updatingSeek || !PreviewSeek.IsEnabled || _preview is not { Player: { } player } session)
+            return;
+
+        double position = e.NewValue / PreviewSeek.Maximum;
+        long duration = PreviewDuration(session, player);
+        if (session.WebTracks is { IsLive: false } && duration > 0)
         {
-            double position = e.NewValue / PreviewSeek.Maximum;
-            player.Position = (float)position;
-            long duration = PreviewDuration(_preview, player);
+            long target = Math.Min((long)(duration * position), Math.Max(0, duration - 1));
+            _pendingWebSeek = (session, target);
+            PreviewTime.Text = $"{FormatTime(target)} / {FormatTime(duration)}";
+            if (!_draggingSeek)
+                ScheduleWebSeek();
+        }
+        else if (player.IsSeekable)
+        {
+            if (session.WebFormat is { AudioOnly: false, IsLive: false } && duration > 0)
+                player.Time = Math.Min((long)(duration * position), duration - 1);
+            else
+                player.Position = (float)position;
             if (player.State == VLCState.Paused && duration > 0)
                 PreviewTime.Text = $"{FormatTime((long)(duration * position))} / {FormatTime(duration)}";
         }
+    }
+
+    /// <summary>在一次进度条操作结束后，从同一个目标时间重新打开两条轨道。</summary>
+    private void ScheduleWebSeek()
+    {
+        if (_webSeekTimer is null)
+        {
+            _webSeekTimer = DispatcherQueue.CreateTimer();
+            _webSeekTimer.Interval = TimeSpan.FromMilliseconds(180);
+            _webSeekTimer.IsRepeating = false;
+            _webSeekTimer.Tick += async (_, _) =>
+            {
+                if (_draggingSeek || _pendingWebSeek is not { } seek)
+                    return;
+                _pendingWebSeek = null;
+                if (_preview == seek.Session && seek.Session.WebTracks is { } tracks)
+                    await PreviewWebTracksAsync(tracks, seek.Position, seek.Session.Player?.State == VLCState.Paused);
+            };
+        }
+        _webSeekTimer.Stop();
+        _webSeekTimer.Start();
     }
 
     private async void PreviewPlay_Click(object sender, RoutedEventArgs e)
@@ -699,6 +740,8 @@ public sealed partial class MediaPanel
         _preview = null;
         WriteWindowLog(LogLevel.Debug, "Playback", "正在关闭预览。");
         _previewClock?.Stop();
+        _webSeekTimer?.Stop();
+        _pendingWebSeek = null;
         _draggingSeek = false;
         PreviewPlay.IsEnabled = PreviewVolumeButton.IsEnabled = false;
         SetPreviewPlayButton(false);
@@ -738,8 +781,6 @@ public sealed partial class MediaPanel
             DisposePreviewResource(session.Media);
             DisposePreviewResource(session.Input);
             DisposePreviewResource(session.BufferedAudio);
-            if (session.BufferedVideo is { } bufferedVideo)
-                DeleteWebMediaFiles(bufferedVideo);
             try
             {
                 if (session.Producer is { } producer)

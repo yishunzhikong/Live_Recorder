@@ -21,9 +21,6 @@ public sealed record WebVideoLink(string Label, string Url, bool AudioOnly, stri
     /// <summary>已知的点播时长，单位毫秒。直播或时长未知时为空。</summary>
     public long? DurationMilliseconds { get; init; }
 
-    /// <summary>解析时 YouTube 播放器校验失败，直链可能受限。</summary>
-    public bool YoutubeChallengeFailed { get; init; }
-
     /// <summary>该格式只有视频轨道，需要搭配音轨才能同时播放画面和声音。</summary>
     public bool VideoOnly { get; init; }
 
@@ -98,11 +95,7 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
             string diagnostics = await errors.ConfigureAwait(false);
             if (diagnostics.Contains("[youtube]", StringComparison.OrdinalIgnoreCase) &&
                 diagnostics.Contains("challenge solving failed", StringComparison.OrdinalIgnoreCase))
-                analysis = analysis with
-                {
-                    YoutubeChallengeFailed = true,
-                    Links = analysis.Links.Select(link => link with { YoutubeChallengeFailed = true }).ToArray()
-                };
+                analysis = analysis with { YoutubeChallengeFailed = true };
             if (debug?.Enabled == true)
                 debug.Write("yt-dlp", $"格式提取完成 · 格式数={analysis.Links.Count} · 音频格式数={analysis.Links.Count(link => link.AudioOnly)} · 含直播格式={analysis.Links.Any(link => link.IsLive)} · 耗时={Stopwatch.GetElapsedTime(started).TotalSeconds:F2} 秒。");
             return analysis;

@@ -20,13 +20,18 @@ public sealed partial class MediaService
     /// <summary>用 Matroska 管道把独立音视频原码交给预览播放器。</summary>
     /// <param name="tracks">选中的音视频轨道。</param>
     /// <param name="token">用于停止预览的令牌。</param>
+    /// <param name="startMilliseconds">点播从媒体时间轴上开始播放的位置。</param>
     /// <returns>播放器读取的 Matroska 流。</returns>
-    public PreviewStream OpenWebTrackPreview(WebVideoTrackPair tracks, CancellationToken token)
+    public PreviewStream OpenWebTrackPreview(WebVideoTrackPair tracks, CancellationToken token, long startMilliseconds = 0)
     {
         var start = ToolProcess.CreateStartInfo(ToolProcess.RequireExecutable(ffmpeg, "FFmpeg"), cacheDirectory);
+        string[] position = !tracks.IsLive && startMilliseconds > 0
+            ? ["-ss", (startMilliseconds / 1000m).ToString(CultureInfo.InvariantCulture)] : [];
+        string[] inputOptions = ["-thread_queue_size", "256", .. position];
         // 预览由 VLC 按时间戳播放。FFmpeg 及时填充管道，避免两个输入同时限速而耗尽播放器缓存。
-        string[] arguments = ["-hide_banner", "-loglevel", "warning", "-nostdin", .. WebTrackInputs(tracks, []),
-            .. MapWebTracks(tracks), "-c", "copy", "-f", "matroska", "-cluster_time_limit", "500", "-flush_packets", "1", "pipe:1"];
+        string[] arguments = ["-hide_banner", "-loglevel", "warning", "-nostdin", .. WebTrackInputs(tracks, inputOptions),
+            .. MapWebTracks(tracks), "-c", "copy", "-avoid_negative_ts", "make_zero", "-f", "matroska",
+            "-cluster_time_limit", "500", "-flush_packets", "1", "pipe:1"];
         foreach (string argument in arguments)
             start.ArgumentList.Add(argument);
         return PreviewStream.Start(start, "FFmpeg 无法合并所选音视频供预览。", token, debug);
@@ -85,9 +90,9 @@ public sealed partial class MediaService
         RecordSessionAsync(WebTrackInputs(tracks, tracks.IsLive ? [] : ["-re"]), null, tracks.IsLive, directory, options, progress,
             token, events, null, title: tracks.Video.Title, webTrackMapping: MapWebTracks(tracks));
 
-    private static string[] WebTrackInputs(WebVideoTrackPair tracks, string[] rate) =>
-        [.. rate, .. NetworkInput(ParseSource(tracks.Video.Url), headers: tracks.Video.Headers),
-            .. rate, .. NetworkInput(ParseSource(tracks.Audio.Url), headers: tracks.Audio.Headers)];
+    private static string[] WebTrackInputs(WebVideoTrackPair tracks, string[] options) =>
+        [.. options, .. NetworkInput(ParseSource(tracks.Video.Url), headers: tracks.Video.Headers),
+            .. options, .. NetworkInput(ParseSource(tracks.Audio.Url), headers: tracks.Audio.Headers)];
 
     private static string[] MapWebTracks(WebVideoTrackPair tracks) =>
         ["-map", StreamSpecifier(tracks.Video, 0, "V:0"), "-map", StreamSpecifier(tracks.Audio, 1, "a:0"), "-sn", "-dn"];
