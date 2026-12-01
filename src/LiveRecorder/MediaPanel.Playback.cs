@@ -35,6 +35,7 @@ public sealed partial class MediaPanel
     private Task _previewCleanup = Task.CompletedTask;
     private string? _lastResultFile;
     private bool _updatingSeek;
+    private double _displayedSeekValue;
     private bool _draggingSeek;
     private DispatcherQueueTimer? _webSeekTimer;
     private (PreviewSession Session, long Position)? _pendingWebSeek;
@@ -681,13 +682,19 @@ public sealed partial class MediaPanel
     private void SetSeekPosition(double value)
     {
         _updatingSeek = true;
-        try { PreviewSeek.Value = Math.Clamp(value, 0, PreviewSeek.Maximum); }
+        try
+        {
+            PreviewSeek.Value = Math.Clamp(value, 0, PreviewSeek.Maximum);
+            _displayedSeekValue = PreviewSeek.Value;
+        }
         finally { _updatingSeek = false; }
     }
 
     private void PreviewSeek_Changed(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_updatingSeek || !PreviewSeek.IsEnabled || _preview is not { Player: { } player } session)
+        // 旧布局或程序刷新产生的延迟事件不得变成新的定位请求。
+        if (_updatingSeek || e.NewValue == _displayedSeekValue || e.NewValue != PreviewSeek.Value ||
+            !PreviewSeek.IsEnabled || _preview is not { Player: { } player } session)
             return;
 
         double position = e.NewValue / PreviewSeek.Maximum;
@@ -726,6 +733,7 @@ public sealed partial class MediaPanel
                 _pendingWebSeek = null;
                 if (_preview != seek.Session || seek.Session.WebTracks is not { } tracks)
                     return;
+                _debug?.Write("Playback", $"用户定位 · 目标={seek.Position} 毫秒。");
                 if (seek.Session.Producer is not null || RequiresWebTrackRestart(tracks.Video))
                     await PreviewWebTracksAsync(tracks, seek.Position, seek.Session.StreamPaused);
                 else if (seek.Session.Player is { } player)
