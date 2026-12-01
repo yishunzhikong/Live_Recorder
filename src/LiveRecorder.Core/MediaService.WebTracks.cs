@@ -28,8 +28,9 @@ public sealed partial class MediaService
         string[] position = !tracks.IsLive && startMilliseconds > 0
             ? ["-ss", (startMilliseconds / 1000m).ToString(CultureInfo.InvariantCulture)] : [];
         string[] probe = tracks.IsLive ? [] : ["-analyzeduration", "1000000"];
-        string[] inputOptions = ["-thread_queue_size", "256", .. probe, .. position];
-        // 预览由 VLC 按时间戳播放。FFmpeg 及时填充管道，避免两个输入同时限速而耗尽播放器缓存。
+        // 点播允许先填充起播缓存，再以略高于实时的速度读取，防止管道过快推进 VLC 的播放时钟。
+        string[] pacing = tracks.IsLive ? [] : ["-readrate", "1.15", "-readrate_initial_burst", "2"];
+        string[] inputOptions = ["-thread_queue_size", "256", .. probe, .. position, .. pacing];
         string[] arguments = ["-hide_banner", "-loglevel", "warning", "-nostdin", .. WebTrackInputs(tracks, inputOptions),
             .. MapWebTracks(tracks), "-c", "copy", "-avoid_negative_ts", "make_zero", "-f", "matroska",
             "-live", "1", "-cluster_time_limit", "500", "-flush_packets", "1", "pipe:1"];
