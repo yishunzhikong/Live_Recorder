@@ -59,8 +59,11 @@ public sealed partial class MediaPanel
         public WebVideoTrackPair? WebTracks { get; set; }
         public long TimelineOffset { get; set; }
         public long StreamTime;
+        public bool StreamSeekable;
+        public bool StreamAudioSelected;
         public bool StreamPaused { get; set; }
         public bool PauseAfterSeek { get; set; }
+        public (long Position, long RequestedAt)? DirectSeek { get; set; }
         public PreviewStream? Producer { get; private set; }
         public bool Opened { get; set; }
         public long Started { get; } = Stopwatch.GetTimestamp();
@@ -181,8 +184,8 @@ public sealed partial class MediaPanel
 
         if (input.Tracks is { } pair)
         {
-            if (CanPlayYouTubeTracksDirectly(pair))
-                await PreviewYouTubeTracksAsync(pair);
+            if (CanPlayWebTracksDirectly(pair))
+                await PreviewDirectWebTracksAsync(pair);
             else
                 await PreviewWebTracksAsync(pair);
             return;
@@ -208,33 +211,31 @@ public sealed partial class MediaPanel
             string location = (source.Scheme is "rtp" or "udp") && source.UserInfo.Length == 0
                 ? $"{source.Scheme}://@{source.Authority}" : input.AbsoluteUri;
             return CreateNetworkMedia(vlc, location, headers);
-        }, format, input: input);
+        }, format, input: format is { IsProgressiveHttp: true, IsLive: false } ? null : input);
     }
 
-    /// <summary>判断两条 YouTube 直链能否由 VLC 直接打开并共享同一组请求选项。</summary>
+    /// <summary>判断两个独立 HTTP 文件是否能由 VLC 共享一组请求选项直接打开。</summary>
     /// <param name="tracks">选中的视频和音频。</param>
     /// <returns>可由 VLC 原生同步播放时为真。</returns>
-    private static bool CanPlayYouTubeTracksDirectly(WebVideoTrackPair tracks)
+    private static bool CanPlayWebTracksDirectly(WebVideoTrackPair tracks)
     {
         if (tracks.IsLive || !tracks.Video.IsProgressiveHttp || !tracks.Audio.IsProgressiveHttp ||
-            !Uri.TryCreate(tracks.Video.PageUrl, UriKind.Absolute, out Uri? page))
+            tracks.Video.Url == tracks.Audio.Url)
             return false;
-        string host = page.IdnHost;
         MediaRequestHeaders? video = tracks.Video.Headers;
         MediaRequestHeaders? audio = tracks.Audio.Headers;
-        return (host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) ||
-                host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase) ||
-                host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase)) &&
-            video?.Origin is null && audio?.Origin is null &&
+        return video?.Origin is null && audio?.Origin is null &&
             video?.UserAgent == audio?.UserAgent && video?.Referer == audio?.Referer;
     }
 
-    /// <summary>由 VLC 在线读取 YouTube 视频和外部音轨，失败时切换到原码供流。</summary>
+    /// <summary>由 VLC 在线读取视频和外部音轨，失败时切换到原码供流。</summary>
     /// <param name="tracks">选中的视频和音频。</param>
     /// <returns>预览启动任务。</returns>
-    private Task PreviewYouTubeTracksAsync(WebVideoTrackPair tracks) =>
-        OpenPreviewAsync("音视频预览", new Uri(tracks.Video.Url), (vlc, _) =>
+    private Task PreviewDirectWebTracksAsync(WebVideoTrackPair tracks) =>
+        OpenPreviewAsync("音视频预览", new Uri(tracks.Video.Url), (vlc, session) =>
         {
+            session.WebTracks = tracks;
+            _debug?.Write("Playback", "VLC 直接读取选中的视频和独立音轨。");
             Media media = CreateNetworkMedia(vlc, tracks.Video.Url, tracks.Video.Headers);
             media.AddOption(":network-caching=1200");
             if (media.AddSlave(MediaSlaveType.Audio, 4, new Uri(tracks.Audio.Url)))
@@ -255,6 +256,8 @@ public sealed partial class MediaPanel
             session.TimelineOffset = start;
             session.PauseAfterSeek = paused;
             session.Replay = () => PreviewWebTracksAsync(tracks);
+            if (start > 0 && tracks.Video.DurationMilliseconds is long duration)
+                PreviewTime.Text = $"{FormatTime(start)} / {FormatTime(duration)}";
             // VLC 自带的 Matroska 解封装器可能无法打开不可寻址的管道。
             return session.FromStream(vlc, _media.OpenWebTrackPreview(tracks, session.Cancellation.Token, start),
                 ":demux=avformat", ":avformat-format=matroska",
@@ -455,6 +458,12 @@ public sealed partial class MediaPanel
                     if (e.Time >= 0)
                         Interlocked.Exchange(ref session.StreamTime, e.Time);
                 };
+                player.SeekableChanged += (_, e) => Volatile.Write(ref session.StreamSeekable, e.Seekable != 0);
+                player.ESSelected += (_, e) =>
+                {
+                    if (e.Type == TrackType.Audio && e.Id >= 0)
+                        Volatile.Write(ref session.StreamAudioSelected, true);
+                };
             }
             if (format is null)
             {
@@ -475,7 +484,7 @@ public sealed partial class MediaPanel
                 throw new InvalidOperationException("VLC 无法开始播放此媒体。");
             if (session.Producer is { } producer)
                 _ = ObserveStreamAsync(session, producer.Completion);
-            else if (session.Selection is null && networkSource is not null && format?.IsLive != true)
+            else if (!session.HasFixedDuration && session.Selection is null && networkSource is not null && format?.IsLive != true)
                 _ = CheckPreviewDurationAsync(session, networkSource, token);
             // 播放请求成功后仍需监控 VLC 是否真正进入播放状态。
             _ = WatchPreviewStartupAsync(session, token);
@@ -624,12 +633,34 @@ public sealed partial class MediaPanel
     {
         long duration = PreviewDuration(session, player);
         long current = session.WebTracks is null ? player.Time : Interlocked.Read(ref session.StreamTime);
+        if (!_draggingSeek && _pendingWebSeek is null && session.DirectSeek is { } seek)
+        {
+            TimeSpan waiting = Stopwatch.GetElapsedTime(seek.RequestedAt);
+            // VLC 有时会先报告请求位置。播放中还要等到时钟实际越过目标，才算恢复。
+            long resumed = Math.Min(Math.Max(0, duration - 1), seek.Position + 250);
+            bool arrived = session.StreamPaused ? Math.Abs(current - seek.Position) <= 1000 :
+                current >= resumed && current - seek.Position <= waiting.TotalMilliseconds + 1000;
+            if (arrived)
+                session.DirectSeek = null;
+            else if (waiting >= TimeSpan.FromSeconds(4) && session.WebTracks is { } tracks)
+            {
+                session.DirectSeek = null;
+                _debug?.Write("Playback", "直链定位尚未完成，从目标位置切换为原码供流。");
+                _ = PreviewWebTracksAsync(tracks, seek.Position, session.StreamPaused);
+                return;
+            }
+            else
+                current = seek.Position;
+        }
         long elapsed = session.TimelineOffset + Math.Max(0, current);
         if (duration > 0)
             elapsed = Math.Min(elapsed, duration);
-        PreviewSeek.IsEnabled = duration > 0 && (session.WebTracks is { IsLive: false } || player.IsSeekable);
+        bool canSeek = session.WebTracks is { } pair
+            ? !pair.IsLive && (session.Producer is not null || Volatile.Read(ref session.StreamSeekable))
+            : player.IsSeekable;
+        PreviewSeek.IsEnabled = duration > 0 && canSeek;
         string time = duration > 0 ? $"{FormatTime(elapsed)} / {FormatTime(duration)}" : FormatTime(elapsed);
-        if (time != PreviewTime.Text)
+        if (_pendingWebSeek is null && time != PreviewTime.Text)
             PreviewTime.Text = time;
         if (!_draggingSeek && _pendingWebSeek is null)
             SetSeekPosition(duration > 0 ? elapsed * PreviewSeek.Maximum / duration : 0);
@@ -680,7 +711,7 @@ public sealed partial class MediaPanel
         }
     }
 
-    /// <summary>在一次进度条操作结束后，从同一个目标时间重新打开两条轨道。</summary>
+    /// <summary>在一次进度条操作结束后定位两条轨道。只有管道预览需要重新建立供流。</summary>
     private void ScheduleWebSeek()
     {
         if (_webSeekTimer is null)
@@ -693,12 +724,30 @@ public sealed partial class MediaPanel
                 if (_draggingSeek || _pendingWebSeek is not { } seek)
                     return;
                 _pendingWebSeek = null;
-                if (_preview == seek.Session && seek.Session.WebTracks is { } tracks)
+                if (_preview != seek.Session || seek.Session.WebTracks is not { } tracks)
+                    return;
+                if (seek.Session.Producer is not null || RequiresWebTrackRestart(tracks.Video))
                     await PreviewWebTracksAsync(tracks, seek.Position, seek.Session.StreamPaused);
+                else if (seek.Session.Player is { } player)
+                {
+                    seek.Session.DirectSeek = (seek.Position, Stopwatch.GetTimestamp());
+                    player.Time = seek.Position;
+                }
             };
         }
         _webSeekTimer.Stop();
         _webSeekTimer.Start();
+    }
+
+    /// <summary>保留已验证能同步定位的视频和音轨取流方式。</summary>
+    /// <param name="video">包含解析来源的视频轨道。</param>
+    /// <returns>原生外部音轨定位未能可靠恢复的网站返回真。</returns>
+    private static bool RequiresWebTrackRestart(WebVideoLink video)
+    {
+        // Bilibili 的独立音轨可直放。实测从 VLC 定位后会停在新位置，因此直接对两条输入定位。
+        return Uri.TryCreate(video.PageUrl, UriKind.Absolute, out Uri? page) &&
+            (page.IdnHost.Equals("bilibili.com", StringComparison.OrdinalIgnoreCase) ||
+                page.IdnHost.EndsWith(".bilibili.com", StringComparison.OrdinalIgnoreCase));
     }
 
     private async void PreviewPlay_Click(object sender, RoutedEventArgs e)
@@ -745,8 +794,14 @@ public sealed partial class MediaPanel
 
     private async Task WatchPreviewStartupAsync(PreviewSession session, CancellationToken token)
     {
-        try { await Task.Delay(TimeSpan.FromSeconds(25), token); }
+        bool directPair = session.WebTracks is not null && session.Producer is null && session.Fallback is not null;
+        try { await Task.Delay(TimeSpan.FromSeconds(directPair ? 8 : 25), token); }
         catch (OperationCanceledException) { return; }
+        if (directPair && (!Volatile.Read(ref session.StreamAudioSelected) || Interlocked.Read(ref session.StreamTime) <= 0))
+        {
+            await PreviewFailedAsync(session, "直链音视频未能及时同步起播。", allowStartedFallback: true);
+            return;
+        }
         if (!session.Opened)
             await PreviewFailedAsync(session, "连接超时，请检查媒体链接。");
     }
@@ -761,11 +816,11 @@ public sealed partial class MediaPanel
         }
     }
 
-    private async Task PreviewFailedAsync(PreviewSession session, string message)
+    private async Task PreviewFailedAsync(PreviewSession session, string message, bool allowStartedFallback = false)
     {
         if (_preview != session)
             return;
-        if (!session.Opened && session.Fallback is { } fallback)
+        if ((!session.Opened || allowStartedFallback) && session.Fallback is { } fallback)
         {
             WriteWindowLog(LogLevel.Warning, "Playback", "直链预览失败，切换到备用预览。");
             session.Fallback = null;
