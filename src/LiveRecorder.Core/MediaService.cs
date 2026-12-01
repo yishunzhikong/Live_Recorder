@@ -284,16 +284,17 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
     /// <param name="token">用于停止任务的取消令牌。</param>
     /// <param name="headers">可选的媒体请求头。</param>
     /// <param name="selection">同一媒体源已经选定的网络入口。</param>
+    /// <param name="title">可用于成品命名的网页媒体标题。</param>
     /// <returns>成品文件的完整路径。</returns>
     /// <exception cref="MediaPublishException">媒体已经下载完成，但未能移到成品路径。</exception>
     public async Task<string> DownloadAsync(Uri source, string directory, IProgress<MediaProgress>? progress, CancellationToken token,
-        MediaRequestHeaders? headers = null, NetworkMediaSelection? selection = null)
+        MediaRequestHeaders? headers = null, NetworkMediaSelection? selection = null, string? title = null)
     {
         bool httpSource = source.Scheme is "http" or "https";
         if (httpSource && selection?.IsHls != true && !IsPlaylistPath(source.AbsolutePath))
         {
             debug?.Write("Download", "尝试直接通过 HTTP 保存媒体。");
-            string? directFile = await TryDownloadHttpAsync(source, directory, progress, token, headers).ConfigureAwait(false);
+            string? directFile = await TryDownloadHttpAsync(source, directory, progress, token, headers, title).ConfigureAwait(false);
             if (directFile is not null)
                 return directFile;
         }
@@ -301,19 +302,20 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
         selection ??= await SelectNetworkMediaAsync(source, token, headers, debug).ConfigureAwait(false);
         debug?.Write("Download", $"交由 FFmpeg 原流封装 · 容器=Matroska · HLS={selection.IsHls} · 节目={selection.Program}。");
         DateTime started = DateTime.Now;
-        string output = Path.Combine(Path.GetFullPath(directory), TimestampedName("video", started) + ".mkv");
-        return await WriteMediaAsync(output, NetworkInput(selection.Source, hls: httpSource, headers: headers), ["-c", "copy"], "matroska", progress, token,
-            audioName: TimestampedName("audio", started), program: selection.Program).ConfigureAwait(false);
+        string output = Path.Combine(Path.GetFullPath(directory), OutputName("video", started, title) + ".mkv");
+        return await WriteMediaAsync(output, NetworkInput(selection.Source, hls: selection.IsHls, headers: headers), ["-c", "copy"], "matroska", progress, token,
+            audioName: OutputName("audio", started, title), program: selection.Program).ConfigureAwait(false);
     }
 
     /// <summary>发布已下载完毕的 M4A 音频。</summary>
     /// <param name="stagedFile">完整的 M4A 缓存文件。</param>
     /// <param name="directory">成品输出目录。</param>
     /// <param name="completedAt">用于生成文件名的完成时间。</param>
+    /// <param name="title">可用于成品命名的网页媒体标题。</param>
     /// <returns>成品音频路径。同名时自动添加序号。</returns>
     /// <exception cref="MediaPublishException">发布失败，异常提供缓存文件位置。</exception>
-    public static string SaveDownloadedAudio(string stagedFile, string directory, DateTime completedAt) =>
-        MediaOutput.Publish(stagedFile, directory, TimestampedName("audio", completedAt), ".m4a");
+    public static string SaveDownloadedAudio(string stagedFile, string directory, DateTime completedAt, string? title = null) =>
+        MediaOutput.Publish(stagedFile, directory, OutputName("audio", completedAt, title), ".m4a");
 
     /// <summary>启动 FFmpeg，把网络媒体复制到供播放器读取的 MPEG-TS 管道。</summary>
     /// <param name="source">预览源地址。</param>
@@ -474,7 +476,8 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
     // FFmpeg 先写便携缓存。任务仍有效且文件完整写出后才移到成品路径。
     private async Task<string> WriteMediaAsync(string output, string[] input, string[] codecs, string format,
         IProgress<MediaProgress>? progress, CancellationToken token,
-        Func<Stream, CancellationToken, Task>? writeInput = null, string? audioName = null, int? program = null)
+        Func<Stream, CancellationToken, Task>? writeInput = null, string? audioName = null, int? program = null,
+        string[]? mapping = null)
     {
         string directory = Path.GetDirectoryName(output)!;
         Directory.CreateDirectory(cacheDirectory);
@@ -488,7 +491,7 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
             if (debug?.Enabled == true)
                 debug.Write("Media", $"写入媒体 · 容器={format} · 节目={program} · 编码参数={string.Join(' ', codecs)}。");
             await FfmpegProcess.RunAsync(ffmpeg, cacheDirectory,
-                ["-n", .. input, .. MapStreams(program), .. codecs, .. containerOptions, "-f", format, partial],
+                ["-n", .. input, .. (mapping ?? MapStreams(program)), .. codecs, .. containerOptions, "-f", format, partial],
                 progress, token, writeInput: writeInput, videoWritten: noteVideo, debug: debug).ConfigureAwait(false);
             if (!File.Exists(partial) || new FileInfo(partial).Length == 0)
                 throw new InvalidOperationException("FFmpeg 没有生成输出文件。");
@@ -503,7 +506,7 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
     }
 
     private async Task<string?> TryDownloadHttpAsync(Uri source, string directory,
-        IProgress<MediaProgress>? progress, CancellationToken token, MediaRequestHeaders? headers)
+        IProgress<MediaProgress>? progress, CancellationToken token, MediaRequestHeaders? headers, string? title)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -539,7 +542,7 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
                 "audio/mpeg" => ".mp3", "audio/mp4" => ".m4a", "audio/aac" => ".aac", _ => ".bin" };
         bool audio = mime.StartsWith("audio/", StringComparison.Ordinal) ||
             (!mime.StartsWith("video/", StringComparison.Ordinal) && IsAudioExtension(safeExtension));
-        string output = NewOutput(directory, audio ? "audio" : "video", safeExtension);
+        string output = NewOutput(directory, audio ? "audio" : "video", safeExtension, title);
         Directory.CreateDirectory(cacheDirectory);
         string partial = Path.Combine(cacheDirectory, $"download-{Guid.NewGuid():N}.part");
         long? expected = response.Content.Headers.ContentLength;
@@ -606,17 +609,39 @@ public sealed partial class MediaService(string? ffmpeg, string cacheDirectory, 
         return ["-map", $"{source}:V:0?", "-map", $"{source}:a:0?", "-sn", "-dn"];
     }
 
-    private static string NewOutput(string directory, string name, string extension) =>
-        Path.Combine(Path.GetFullPath(directory), TimestampedName(name, DateTime.Now) + extension);
+    private static string NewOutput(string directory, string name, string extension, string? title = null) =>
+        Path.Combine(Path.GetFullPath(directory), OutputName(name, DateTime.Now, title) + extension);
 
     private static string TimestampedName(string prefix, DateTime started) =>
         FormattableString.Invariant($"{prefix}_{started:yyyyMMdd_HHmmss}");
 
+    /// <summary>按现有前缀生成标题名称，没有可用标题时使用时间。</summary>
+    /// <param name="prefix">媒体操作已有的文件名前缀。</param>
+    /// <param name="time">无法使用标题时采用的时间。</param>
+    /// <param name="title">可选的网页标题。</param>
+    /// <returns>不包含扩展名的名称。</returns>
+    private static string OutputName(string prefix, DateTime time, string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return TimestampedName(prefix, time);
+
+        string safe = string.Join('_', title.Split(Path.GetInvalidFileNameChars(),
+            StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)).TrimEnd('.', ' ');
+        const int maxTitleLength = 120;
+        if (safe.Length > maxTitleLength)
+        {
+            // 保留完整字符，并为前缀、同名编号和扩展名留出空间。
+            int length = char.IsHighSurrogate(safe[maxTitleLength - 1]) ? maxTitleLength - 1 : maxTitleLength;
+            safe = safe[..length].TrimEnd('.', ' ');
+        }
+        return safe.Length == 0 ? TimestampedName(prefix, time) : $"{prefix}_{safe}";
+    }
+
     // 用原生创建操作抢占目录名，避免多个实例同时录制时共用一个分片目录。
-    private static string CreateRecordingDirectory(string directory, DateTime startedAt)
+    private static string CreateRecordingDirectory(string directory, DateTime startedAt, string? title)
     {
         directory = Directory.CreateDirectory(directory).FullName;
-        string name = "record_" + startedAt.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+        string name = OutputName("record", startedAt, title);
         for (int count = 1; ; count++)
         {
             string destination = Path.Combine(directory, MediaOutput.AvailableName(name, count));

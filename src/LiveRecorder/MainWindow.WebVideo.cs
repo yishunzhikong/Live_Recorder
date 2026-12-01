@@ -12,6 +12,8 @@ public sealed partial class MainWindow
     private WebVideoAnalyzer _webAnalyzer;
     private AppMode _mode;
     private bool _loadingCookieFile;
+    private bool _updatingWebFormats;
+    private int _preferredWebAudioIndex;
     private string? _cookieFileError;
 
     /// <summary>返回当前启用的 Cookie 来源，关闭时为空。</summary>
@@ -45,16 +47,25 @@ public sealed partial class MainWindow
     {
         if (MediaPane is null || SourceBox is null)
             return;
-        WebVideoLink? format = _mode == AppMode.WebVideo ? WebFormatBox.SelectedItem as WebVideoLink : null;
         string idle = _mode == AppMode.Live ? "选择预览链接或打开本地视频。" : "在左侧选择解析出的媒体直链，或打开本地视频。";
         try
         {
+            var video = WebVideoFormatBox?.SelectedItem as WebVideoLink;
+            var audio = WebAudioFormatBox?.SelectedItem as WebVideoLink;
+            WebVideoLink? format = _mode == AppMode.WebVideo ? video ?? audio : null;
+            WebVideoTrackPair? pair = _mode == AppMode.WebVideo && video is { VideoOnly: true } && audio is not null
+                ? new(video, audio) : null;
             string address = _mode == AppMode.Live ? SourceBox.Text :
                 format?.Url ?? throw new ArgumentException("请先在左侧分析网页链接并选择媒体格式。");
-            MediaPane.SetSource(new(MediaService.ParseSource(address), format), "", idle);
+            var input = new MediaPanel.Input(MediaService.ParseSource(address), format, pair);
+            if (_mode == AppMode.WebVideo)
+                WebLinkBox.Text = input.DirectLinks;
+            MediaPane.SetSource(input, "", idle);
         }
         catch (ArgumentException ex)
         {
+            if (_mode == AppMode.WebVideo)
+                WebLinkBox.Text = "";
             MediaPane.SetSource(null, ex.Message, idle);
         }
     }
@@ -117,19 +128,15 @@ public sealed partial class MainWindow
     /// <summary>在网页地址或 Cookie 选项变化后清空旧的解析结果。</summary>
     private void ResetWebAnalysis()
     {
-        if (WebFormatBox is null || WebLinkBox is null || MediaPane is null)
+        if (WebAudioFormatBox is null || WebLinkBox is null || MediaPane is null)
             return;
-        WebFormatBox.ItemsSource = null;
-        WebLinkBox.Text = "";
+        SetWebFormats([]);
         WebVideoTitle.Text = "";
-        UpdateWebActions(!MediaPane.IsBusy);
-        PublishMediaSource();
     }
 
     private async void AnalyzeWeb_Click(object sender, RoutedEventArgs e) => await MediaPane.RunAsync("分析中", async token =>
     {
-        WebFormatBox.ItemsSource = null;
-        WebLinkBox.Text = "";
+        SetWebFormats([]);
         WebVideoTitle.Text = "正在分析网页…";
         MediaPane.SetStatus("分析中", "正在识别网页中的视频格式…", LogLevel.Debug);
         try
@@ -142,9 +149,11 @@ public sealed partial class MainWindow
                 cookieBrowser: useCookieFile ? null : cookieSource,
                 cookieFile: useCookieFile ? PortableStorage.CookieFile : null);
             WebVideoTitle.Text = result.Title;
-            WebFormatBox.ItemsSource = result.Links;
-            WebFormatBox.SelectedIndex = 0;
-            MediaPane.SetStatus("分析完成", $"找到 {result.Links.Count} 条媒体直链。点击右侧「预览链接」播放所选格式。");
+            SetWebFormats(result.Links);
+            string detail = $"找到 {result.Links.Count} 条媒体直链。点击右侧「预览链接」播放所选格式。";
+            if (result.YoutubeChallengeFailed)
+                detail += " yt-dlp 未能完成 YouTube 播放器校验，部分格式或取流速度可能受限。";
+            MediaPane.SetStatus("分析完成", detail, result.YoutubeChallengeFailed ? LogLevel.Warning : LogLevel.Information);
         }
         catch
         {
@@ -155,9 +164,30 @@ public sealed partial class MainWindow
 
     private void WebFormat_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (MediaPane is null || WebLinkBox is null)
+        if (_updatingWebFormats || MediaPane is null || WebLinkBox is null)
             return;
-        WebLinkBox.Text = (WebFormatBox.SelectedItem as WebVideoLink)?.Url ?? "";
+        if (ReferenceEquals(sender, WebAudioFormatBox) && WebAudioFormatBox.SelectedIndex >= 0)
+            _preferredWebAudioIndex = WebAudioFormatBox.SelectedIndex;
+        UpdateWebActions(!MediaPane.IsBusy);
+        PublishMediaSource();
+    }
+
+    /// <summary>按媒体轨道拆分解析结果。有独立音轨时优先选择可配对的视频格式。</summary>
+    /// <param name="links">yt-dlp 返回的可用格式列表。</param>
+    private void SetWebFormats(IReadOnlyList<WebVideoLink> links)
+    {
+        WebVideoLink[] video = links.Where(link => !link.AudioOnly).ToArray();
+        WebVideoLink[] audio = links.Where(link => link.AudioOnly).ToArray();
+        _updatingWebFormats = true;
+        try
+        {
+            WebVideoFormatBox.ItemsSource = video;
+            WebAudioFormatBox.ItemsSource = audio;
+            _preferredWebAudioIndex = 0;
+            int splitVideo = audio.Length > 0 ? Array.FindIndex(video, link => link.VideoOnly) : -1;
+            WebVideoFormatBox.SelectedIndex = video.Length == 0 ? -1 : Math.Max(0, splitVideo);
+        }
+        finally { _updatingWebFormats = false; }
         UpdateWebActions(!MediaPane.IsBusy);
         PublishMediaSource();
     }
@@ -169,7 +199,17 @@ public sealed partial class MainWindow
         WebCookieBrowserBox.IsEnabled = enabled && useCookies;
         WebCookieFileSettings.Visibility = WebCookieSource == "file" ? Visibility.Visible : Visibility.Collapsed;
         WebCookieFileBox.IsEnabled = enabled;
-        WebFormatBox.IsEnabled = enabled && WebFormatBox.Items.Count > 0;
+        bool useEmbeddedAudio = WebVideoFormatBox.SelectedItem is WebVideoLink { VideoOnly: false };
+        int audioIndex = !useEmbeddedAudio && WebAudioFormatBox.Items.Count > 0 ? _preferredWebAudioIndex : -1;
+        if (WebAudioFormatBox.SelectedIndex != audioIndex)
+        {
+            _updatingWebFormats = true;
+            try { WebAudioFormatBox.SelectedIndex = audioIndex; }
+            finally { _updatingWebFormats = false; }
+        }
+        WebVideoFormatBox.IsEnabled = enabled && WebVideoFormatBox.Items.Count > 0;
+        WebAudioFormatBox.IsEnabled = enabled && audioIndex >= 0;
+        WebAudioFormatBox.PlaceholderText = useEmbeddedAudio ? "没有可单独选择的音频" : "没有音频格式";
     }
 
 }
