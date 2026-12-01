@@ -54,6 +54,7 @@ public sealed partial class MediaPanel
         public MediaPlayer? Player { get; set; }
         public StreamMediaInput? Input { get; set; }
         public FileStream? BufferedAudio { get; set; }
+        public DirectoryInfo? BufferedVideo { get; set; }
         public PreviewStream? Producer { get; private set; }
         public bool Opened { get; set; }
         public long Started { get; } = Stopwatch.GetTimestamp();
@@ -169,10 +170,16 @@ public sealed partial class MediaPanel
 
         if (input.Tracks is { } pair)
         {
+            if (pair.CanDownloadVod && pair.Video.YoutubeChallengeFailed)
+            {
+                await PreviewBufferedWebVideoAsync(pair);
+                return;
+            }
             await OpenPreviewAsync("音视频预览", null, (vlc, session) =>
                 // VLC 自带的 Matroska 解封装器可能无法打开不可寻址的管道。
                 session.FromStream(vlc, _media.OpenWebTrackPreview(pair, session.Cancellation.Token), ":demux=avformat",
-                    pair.IsLive ? ":file-caching=300" : ":file-caching=1800"), pair.Video);
+                    pair.IsLive ? ":file-caching=300" : ":file-caching=1800"), pair.Video,
+                pair.CanDownloadVod ? () => PreviewBufferedWebVideoAsync(pair) : null);
             return;
         }
         if (input.WebFormat is { AudioOnly: true } audio)
@@ -197,6 +204,24 @@ public sealed partial class MediaPanel
                 ? $"{source.Scheme}://@{source.Authority}" : input.AbsoluteUri;
             return CreateNetworkMedia(vlc, location, headers);
         }, format, input: input);
+    }
+
+    /// <summary>直链受限时先准备完整点播缓存，再播放可寻址的原码 MKV。</summary>
+    /// <param name="tracks">当前选中的音视频轨道。</param>
+    /// <returns>预览启动任务。</returns>
+    private Task PreviewBufferedWebVideoAsync(WebVideoTrackPair tracks)
+    {
+        string? file = null;
+        return OpenPreviewAsync("音视频预览", null, (vlc, _) => new Media(vlc, file!, FromType.FromPath), tracks.Video,
+            prepareMedia: async session =>
+            {
+                PreviewMessage.Text = "正在缓冲点播音视频…";
+                session.BufferedVideo = Directory.CreateDirectory(Path.Combine(PortableStorage.CacheDirectory,
+                    $"preview-video-{Guid.NewGuid():N}"));
+                file = await _webAnalyzer.DownloadVodTracksAsync(tracks, session.BufferedVideo.FullName, _ffmpegPath,
+                    progress: null, session.Cancellation.Token);
+                session.HasFixedDuration = true;
+            });
     }
 
     /// <summary>预览网页音轨，必要时用 yt-dlp 保留解析会话的请求条件。</summary>
@@ -249,7 +274,7 @@ public sealed partial class MediaPanel
             {
                 session.Input = new StreamMediaInput(session.BufferedAudio!);
                 return new Media(vlc, session.Input, ":demux=flac");
-            }, audio, prepareMusic: session => BufferFlacPreviewAsync(session, audio));
+            }, audio, prepareMedia: session => BufferFlacPreviewAsync(session, audio));
         }
 
         return OpenPreviewAsync(audio.Label, null, (vlc, session) =>
@@ -316,11 +341,11 @@ public sealed partial class MediaPanel
     /// <param name="format">可选的 yt-dlp 格式与请求头信息。</param>
     /// <param name="fallback">可选的操作，在当前媒体尚未开始播放便失败时执行。</param>
     /// <param name="input">可选的当前网络媒体快照，用于共享 HLS 选流。</param>
-    /// <param name="prepareMusic">备用音乐预览所需的异步准备操作。</param>
+    /// <param name="prepareMedia">备用预览所需的异步准备操作。</param>
     /// <returns>完成启动处理的任务。任务返回时播放器可能仍在缓冲。</returns>
     private async Task OpenPreviewAsync(string title, Uri? networkSource, Func<LibVLC, PreviewSession, Media> loadMedia,
         WebVideoLink? format = null, Func<Task>? fallback = null, Input? input = null,
-        Func<PreviewSession, Task>? prepareMusic = null)
+        Func<PreviewSession, Task>? prepareMedia = null)
     {
         if (_closeWhenIdle)
             return;
@@ -329,7 +354,7 @@ public sealed partial class MediaPanel
         Task previous = StopPreviewAsync();
         var session = new PreviewSession(networkSource, format)
         {
-            Replay = () => OpenPreviewAsync(title, networkSource, loadMedia, format, fallback, input, prepareMusic),
+            Replay = () => OpenPreviewAsync(title, networkSource, loadMedia, format, fallback, input, prepareMedia),
             Fallback = fallback
         };
         _preview = session;
@@ -351,10 +376,10 @@ public sealed partial class MediaPanel
             await Task.Yield();
             await previous;
             CancellationToken token = session.Cancellation.Token;
-            if (prepareMusic is not null)
+            if (prepareMedia is not null)
             {
                 token.ThrowIfCancellationRequested();
-                await prepareMusic(session);
+                await prepareMedia(session);
             }
             if (input is not null)
             {
@@ -645,7 +670,7 @@ public sealed partial class MediaPanel
             return;
         if (!session.Opened && session.Fallback is { } fallback)
         {
-            WriteWindowLog(LogLevel.Warning, "Playback", "音频直放失败，切换到备用预览。");
+            WriteWindowLog(LogLevel.Warning, "Playback", "直链预览失败，切换到备用预览。");
             session.Fallback = null;
             await fallback();
             return;
@@ -713,6 +738,8 @@ public sealed partial class MediaPanel
             DisposePreviewResource(session.Media);
             DisposePreviewResource(session.Input);
             DisposePreviewResource(session.BufferedAudio);
+            if (session.BufferedVideo is { } bufferedVideo)
+                DeleteWebMediaFiles(bufferedVideo);
             try
             {
                 if (session.Producer is { } producer)

@@ -740,15 +740,15 @@ public sealed partial class MediaPanel : UserControl
             return await Task.Run(() => MediaService.SaveDownloadedAudio(file, directory, DateTime.Now, audio.Title), token);
         }
         catch (MediaPublishException) { preserveDownload = true; throw; }
-        finally { if (!preserveDownload) DeleteWebAudioFiles(work); }
+        finally { if (!preserveDownload) DeleteWebMediaFiles(work); }
     }
 
-    private void DeleteWebAudioFiles(DirectoryInfo folder)
+    private void DeleteWebMediaFiles(DirectoryInfo folder)
     {
         try { folder.Delete(recursive: true); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            WriteWindowLog(LogLevel.Warning, "Download", "无法清理音频缓存。", ex);
+            WriteWindowLog(LogLevel.Warning, "Media", "无法清理网页媒体缓存。", ex);
         }
     }
 

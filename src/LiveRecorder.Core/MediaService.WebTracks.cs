@@ -9,6 +9,10 @@ public sealed record WebVideoTrackPair(WebVideoLink Video, WebVideoLink Audio)
 {
     /// <summary>有任一轨道为直播时，整组按直播处理。</summary>
     public bool IsLive => Video.IsLive || Audio.IsLive;
+
+    /// <summary>是否可由 yt-dlp 按两个已选格式使用点播下载流程。</summary>
+    public bool CanDownloadVod => !IsLive &&
+        !string.IsNullOrWhiteSpace(Video.FormatId) && !string.IsNullOrWhiteSpace(Audio.FormatId);
 }
 
 public sealed partial class MediaService
@@ -38,8 +42,7 @@ public sealed partial class MediaService
     public Task<string> DownloadWebTracksAsync(WebVideoTrackPair tracks, string directory, IProgress<MediaProgress>? progress,
         CancellationToken token, WebVideoAnalyzer? analyzer = null)
     {
-        if (!tracks.IsLive && analyzer is not null &&
-            !string.IsNullOrWhiteSpace(tracks.Video.FormatId) && !string.IsNullOrWhiteSpace(tracks.Audio.FormatId))
+        if (tracks.CanDownloadVod && analyzer is not null)
             return DownloadVodAsync(tracks, directory, analyzer, progress, token);
 
         return WriteMediaAsync(NewOutput(directory, "video", ".mkv", tracks.Video.Title), WebTrackInputs(tracks, []),
