@@ -9,17 +9,20 @@ public sealed class PreviewStream : IAsyncDisposable
 {
     private readonly Process _process;
     private readonly CancellationTokenRegistration _cancellation;
+    private readonly PreviewPrefetch? _prefetch;
 
     private PreviewStream(Process process, string errorMessage, CancellationToken token, DebugTrace? debug,
-        IDisposable? cleanup, bool includeDiagnostics)
+        IDisposable? cleanup, bool includeDiagnostics, bool prefetch)
     {
         _process = process;
-        Content = process.StandardOutput.BaseStream;
         _cancellation = token.UnsafeRegister(static state => ToolProcess.Stop((Process)state!), process);
+        Stream output = process.StandardOutput.BaseStream;
+        _prefetch = prefetch ? new PreviewPrefetch(output, token) : null;
+        Content = _prefetch?.Content ?? output;
         Completion = MonitorAsync(process, errorMessage, token, debug, cleanup, includeDiagnostics);
     }
 
-    /// <summary>子进程标准输出中的媒体数据流。</summary>
+    /// <summary>来自子进程标准输出的媒体数据流，可带有预读缓冲。</summary>
     public Stream Content { get; }
     /// <summary>监控子进程退出的任务。非零退出通过任务异常报告。</summary>
     public Task Completion { get; }
@@ -31,9 +34,10 @@ public sealed class PreviewStream : IAsyncDisposable
     /// <param name="debug">可选的诊断记录器。</param>
     /// <param name="cleanup">启动成功后由预览流负责释放的临时资源。</param>
     /// <param name="includeDiagnostics">是否在错误提示中附带子进程 stderr。</param>
+    /// <param name="prefetch">是否用有界内存缓冲预读点播内容。</param>
     /// <returns>读取标准输出媒体数据的预览流。</returns>
     internal static PreviewStream Start(ProcessStartInfo start, string errorMessage, CancellationToken token, DebugTrace? debug = null,
-        IDisposable? cleanup = null, bool includeDiagnostics = true)
+        IDisposable? cleanup = null, bool includeDiagnostics = true, bool prefetch = false)
     {
         token.ThrowIfCancellationRequested();
         start.RedirectStandardOutput = true;
@@ -43,7 +47,7 @@ public sealed class PreviewStream : IAsyncDisposable
         {
             process.Start();
             debug?.Write("Playback", $"启动预览供流子进程 · 工具={Path.GetFileName(start.FileName)} · PID={process.Id}。");
-            return new PreviewStream(process, errorMessage, token, debug, cleanup, includeDiagnostics);
+            return new PreviewStream(process, errorMessage, token, debug, cleanup, includeDiagnostics, prefetch);
         }
         catch (Exception ex)
         {
@@ -94,7 +98,9 @@ public sealed class PreviewStream : IAsyncDisposable
             try
             {
                 await _cancellation.DisposeAsync().ConfigureAwait(false);
-                await Content.DisposeAsync().ConfigureAwait(false);
+                if (_prefetch is not null)
+                    await _prefetch.DisposeAsync().ConfigureAwait(false);
+                await _process.StandardOutput.BaseStream.DisposeAsync().ConfigureAwait(false);
             }
             finally { _process.Dispose(); }
         }

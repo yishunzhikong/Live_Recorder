@@ -28,15 +28,14 @@ public sealed partial class MediaService
         string[] position = !tracks.IsLive && startMilliseconds > 0
             ? ["-ss", (startMilliseconds / 1000m).ToString(CultureInfo.InvariantCulture)] : [];
         string[] probe = tracks.IsLive ? [] : ["-analyzeduration", "1000000"];
-        // 点播允许先填充起播缓存，再以略高于实时的速度读取，防止管道过快推进 VLC 的播放时钟。
-        string[] pacing = tracks.IsLive ? [] : ["-readrate", "1.15", "-readrate_initial_burst", "2"];
-        string[] inputOptions = ["-thread_queue_size", "256", .. probe, .. position, .. pacing];
+        // 点播由 VLC 控制节奏，FFmpeg 在有限的内存缓冲内提前读取原始轨道。
+        string[] inputOptions = ["-thread_queue_size", "256", .. probe, .. position];
         string[] arguments = ["-hide_banner", "-loglevel", "warning", "-nostdin", .. WebTrackInputs(tracks, inputOptions),
             .. MapWebTracks(tracks), "-c", "copy", "-avoid_negative_ts", "make_zero", "-f", "matroska",
             "-live", "1", "-cluster_time_limit", "500", "-flush_packets", "1", "pipe:1"];
         foreach (string argument in arguments)
             start.ArgumentList.Add(argument);
-        return PreviewStream.Start(start, "FFmpeg 无法合并所选音视频供预览。", token, debug);
+        return PreviewStream.Start(start, "FFmpeg 无法合并所选音视频供预览。", token, debug, prefetch: !tracks.IsLive);
     }
 
     /// <summary>下载选中的独立音视频轨道并原码封装为一个 MKV 文件。</summary>
