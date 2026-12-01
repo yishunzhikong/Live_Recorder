@@ -185,7 +185,7 @@ public sealed partial class MediaPanel
 
         if (input.Tracks is { } pair)
         {
-            if (CanPlayWebTracksDirectly(pair))
+            if (CanPlayWebTracksDirectly(pair) && (!RequiresSharedTrackClock(pair.Video) || !File.Exists(_ffmpegPath)))
                 await PreviewDirectWebTracksAsync(pair);
             else
                 await PreviewWebTracksAsync(pair);
@@ -734,7 +734,7 @@ public sealed partial class MediaPanel
                 if (_preview != seek.Session || seek.Session.WebTracks is not { } tracks)
                     return;
                 _debug?.Write("Playback", $"用户定位 · 目标={seek.Position} 毫秒。");
-                if (seek.Session.Producer is not null || RequiresWebTrackRestart(tracks.Video))
+                if (seek.Session.Producer is not null)
                     await PreviewWebTracksAsync(tracks, seek.Position, seek.Session.StreamPaused);
                 else if (seek.Session.Player is { } player)
                 {
@@ -747,12 +747,12 @@ public sealed partial class MediaPanel
         _webSeekTimer.Start();
     }
 
-    /// <summary>保留已验证能同步定位的视频和音轨取流方式。</summary>
+    /// <summary>判断分离轨道是否需要先用同一个容器统一音视频时钟。</summary>
     /// <param name="video">包含解析来源的视频轨道。</param>
-    /// <returns>原生外部音轨定位未能可靠恢复的网站返回真。</returns>
-    private static bool RequiresWebTrackRestart(WebVideoLink video)
+    /// <returns>需要先同步封装再交给 VLC 时为真。</returns>
+    private static bool RequiresSharedTrackClock(WebVideoLink video)
     {
-        // Bilibili 的独立音轨可直放。实测从 VLC 定位后会停在新位置，因此直接对两条输入定位。
+        // Bilibili 的分离轨道统一交给 FFmpeg 封装，让 VLC 以同一个时间轴播放和定位。
         return Uri.TryCreate(video.PageUrl, UriKind.Absolute, out Uri? page) &&
             (page.IdnHost.Equals("bilibili.com", StringComparison.OrdinalIgnoreCase) ||
                 page.IdnHost.EndsWith(".bilibili.com", StringComparison.OrdinalIgnoreCase));
