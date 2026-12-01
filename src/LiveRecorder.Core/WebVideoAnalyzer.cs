@@ -24,6 +24,9 @@ public sealed record WebVideoLink(string Label, string Url, bool AudioOnly, stri
     /// <summary>该格式只有视频轨道，需要搭配音轨才能同时播放画面和声音。</summary>
     public bool VideoOnly { get; init; }
 
+    /// <summary>是否为可通过 HTTP 直接播放的独立文件轨道。</summary>
+    public bool IsProgressiveHttp { get; init; }
+
     /// <summary>DASH 清单中对应格式的 FFmpeg 流索引。直链或未知时为空。</summary>
     public int? ManifestStreamIndex { get; init; }
 
@@ -433,6 +436,7 @@ public sealed class WebVideoAnalyzer(string? executable, string deno, string cac
                 Title = title,
                 DurationMilliseconds = duration,
                 VideoOnly = video != "none" && audio == "none",
+                IsProgressiveHttp = protocol is "http" or "https",
                 ManifestStreamIndex = protocol == "http_dash_segments" &&
                     format.TryGetProperty("manifest_stream_number", out JsonElement streamIndex) &&
                     streamIndex.ValueKind == JsonValueKind.Number && streamIndex.TryGetInt32(out int index) && index >= 0
