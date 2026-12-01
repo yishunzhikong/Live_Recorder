@@ -31,8 +31,11 @@ public sealed class PreviewTimelineSlider : Slider
         finally { IsChangingFromInput = wasChanging; }
     }
 
-    private sealed class TimelinePeer(PreviewTimelineSlider owner) : SliderAutomationPeer(owner), IRangeValueProvider
+    private sealed class TimelinePeer(PreviewTimelineSlider owner) : FrameworkElementAutomationPeer(owner), IRangeValueProvider
     {
+        protected override string GetClassNameCore() => nameof(Slider);
+        protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Slider;
+
         protected override object GetPatternCore(PatternInterface patternInterface) =>
             patternInterface == PatternInterface.RangeValue ? this : base.GetPatternCore(patternInterface);
 
